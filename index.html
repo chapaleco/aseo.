@@ -263,6 +263,7 @@ function aplicarRol() {
   // Inventario: ocultar botón agregar si es vendedor
   const btnAgregar = document.getElementById('btn-agregar-prod');
   if(btnAgregar) btnAgregar.style.display = esVendedor ? 'none' : 'inline-flex';
+  const btnImp=document.getElementById('btn-importar'); if(btnImp) btnImp.style.display = (S.rol==='dueno') ? 'inline-flex' : 'none';
   // Ir a pedidos si es vendedor
   const navFab=document.getElementById('nav-fabrica');
   if(navFab) navFab.style.display = esVendedor ? 'none' : 'flex';
@@ -418,6 +419,102 @@ function updateClock() {
   if(el) el.textContent=n.toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'})+' · '+n.toLocaleDateString('es-CO',{weekday:'short',day:'2-digit',month:'short'});
 }
 setInterval(updateClock,1000); updateClock();
+
+// ══════════════════════════════════════════
+//  CARGAR PRODUCTOS DESDE EXCEL
+// ══════════════════════════════════════════
+const IMP_CATS={};
+let _imp=null;
+const _impNorm=t=>String(t||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();
+const _impNum=v=>{ let t=String(v==null?'':v).trim().replace(/\s/g,''); if(!t) return 0; if(/^-?\d{1,3}(\.\d{3})+(,\d+)?$/.test(t)) t=t.replace(/\./g,'').replace(',','.'); else t=t.replace(',','.'); const n=parseFloat(t); return isNaN(n)?0:n; };
+function _impCsv(texto){
+  const sep=((texto.split('\n')[0]||'').match(/;/g)||[]).length>((texto.split('\n')[0]||'').match(/,/g)||[]).length?';':',';
+  const filas=[]; let fila=[],cel='',q=false;
+  for(let i=0;i<texto.length;i++){ const ch=texto[i];
+    if(q){ if(ch==='"'){ if(texto[i+1]==='"'){cel+='"';i++;} else q=false; } else cel+=ch; }
+    else if(ch==='"') q=true;
+    else if(ch===sep){ fila.push(cel); cel=''; }
+    else if(ch==='\n'){ fila.push(cel); filas.push(fila); fila=[]; cel=''; }
+    else if(ch!=='\r') cel+=ch; }
+  if(cel||fila.length){ fila.push(cel); filas.push(fila); }
+  return filas.map(f=>f.map(x=>x.trim()));
+}
+function _impFilas(texto){
+  // Devuelve { filas: tabla de productos, cats: {id: nombre} si el archivo trae la tabla de categorías }
+  if(/<table/i.test(texto)){
+    const doc=new DOMParser().parseFromString(texto,'text/html'); const tablas=[];
+    doc.querySelectorAll('table').forEach(tb=>{ const f=[]; tb.querySelectorAll('tr').forEach(tr=>f.push([...tr.children].map(td=>td.textContent.trim()))); tablas.push(f); });
+    let filas=tablas.find(f=>f[0]&&f[0].map(_impNorm).some(h=>h==='nombre')&&f[0].length>=5)||tablas[0]||[];
+    const cats={}; const tc=tablas.find(f=>f!==filas&&f[0]&&f[0].length===2&&f[0].map(_impNorm).includes('nombre'));
+    if(tc) tc.slice(1).forEach(r=>{ if(r[0]&&r[1]) cats[String(r[0]).trim()]=r[1].trim(); });
+    return {filas,cats};
+  }
+  return {filas:_impCsv(texto),cats:{}};
+}
+window.abrirImportar=function(){
+  _imp=null;
+  document.getElementById('mo-imp-body').innerHTML=`<div class="mt2">📥 Cargar productos desde Excel</div>
+  <div style="font-size:12px;color:var(--t3);margin-bottom:10px">Sube el archivo de tu sistema anterior (.xls o .csv). Debe traer las columnas: CODIGO, NOMBRE, VALOR COMPRA, VALOR VENTA, MAYOREO, CANTIDAD, STOK y CATEGORIA.</div>
+  <input type="file" id="imp-file" accept=".xls,.xlsx,.csv,.html,.htm,.txt" class="fi" onchange="impLeer(this)">
+  <div id="imp-cfg" style="margin-top:12px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-imp')">Cerrar</button></div>`;
+  abrirMo('mo-imp');
+};
+window.impLeer=async function(inp){
+  const f=inp.files&&inp.files[0]; if(!f) return;
+  const cfg=document.getElementById('imp-cfg'); cfg.innerHTML='Leyendo…';
+  try{
+    const texto=await f.text(); const leido=_impFilas(texto); const filas=leido.filas.filter(r=>r.some(x=>x!==''));
+    if(filas.length<2) throw new Error('El archivo no tiene filas. Si es un Excel (.xlsx), guárdalo como CSV e inténtalo de nuevo.');
+    const H=filas[0].map(_impNorm); const col=(...n)=>{ for(const x of n){ const i=H.indexOf(x); if(i>=0) return i; } return -1; };
+    const c={cod:col('codigo','cod','barcode','codigo de barras'),nom:col('nombre','producto','descripcion'),com:col('valor compra','compra','costo'),ven:col('valor venta','venta','precio'),may:col('mayoreo','mayorista'),can:col('cantidad','existencias','stock actual'),min:col('stok','stock','stock minimo','minimo'),cat:col('categoria')};
+    if(c.nom<0||c.ven<0) throw new Error('No encontré las columnas NOMBRE y VALOR VENTA. Revisa los títulos de la primera fila.');
+    const g=(r,i)=>(i>=0&&r[i]!==undefined)?r[i]:'';
+    const items=filas.slice(1).map(r=>({cod:String(g(r,c.cod)).trim(),nom:String(g(r,c.nom)).trim(),com:_impNum(g(r,c.com)),ven:_impNum(g(r,c.ven)),may:_impNum(g(r,c.may)),can:_impNum(g(r,c.can)),min:_impNum(g(r,c.min)),cat:String(g(r,c.cat)).trim()})).filter(x=>x.nom);
+    _imp={items,hayCat:c.cat>=0,cats:leido.cats};
+    impPantalla();
+  }catch(e){ cfg.innerHTML='<div style="color:var(--danger);font-size:13px">⚠️ '+e.message+'</div>'; }
+};
+const _impDudoso=x=> x.ven<=0 || x.ven<x.com || x.nom.length<3 || /^[0\s.\-]+$/.test(x.nom) || /^(sin na|n ?\. ?a\.?$|sin nada|sin prod)/i.test(x.nom);
+function impPantalla(){
+  const it=_imp.items; const cats=[...new Set(it.map(x=>x.cat))].sort((a,b)=>(parseFloat(a)||0)-(parseFloat(b)||0));
+  const neg=it.filter(x=>x.can<0).length, dud=it.filter(_impDudoso).length;
+  document.getElementById('imp-cfg').innerHTML=`
+  <div style="font-size:13px;margin-bottom:10px"><b>${it.length}</b> productos en el archivo · <b>${neg}</b> con cantidad negativa · <b>${dud}</b> con datos dudosos</div>
+  <div class="form-row"><div class="fg"><label class="fl">Mayoreo aplica desde (unidades)</label><input class="fi" id="imp-may" type="number" min="1" value="6"></div></div>
+  <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin:6px 0"><input type="checkbox" id="imp-neg" checked> Cargar en 0 las cantidades negativas</label>
+  <label style="display:flex;gap:8px;align-items:center;font-size:13px;margin:6px 0"><input type="checkbox" id="imp-dud" checked> Omitir los productos dudosos (sin precio de venta, venta menor que la compra, nombres vacíos)</label>
+  ${_imp.hayCat?`<div style="font-size:12px;font-weight:600;margin:12px 0 6px">Nombres de las categorías</div>
+  <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:6px;max-height:200px;overflow:auto">${cats.map(k=>`<div style="display:flex;align-items:center;gap:6px;font-size:12px"><span style="width:44px;color:var(--t3)">${k||'—'}</span><input class="fi imp-cat" data-k="${k}" style="padding:5px 8px" value="${((_imp.cats[k])||(k?(/^\d+$/.test(k)?'Categoría '+k:k):'General')).replace(/"/g,'&quot;')}"></div>`).join('')}</div>`:''}
+  <div id="imp-res" style="font-size:13px;margin-top:12px"></div>
+  <div class="ma" style="margin-top:12px"><button class="btn bp" id="imp-go" onclick="impCargar()">Cargar productos</button></div>`;
+}
+window.impCargar=async function(){
+  if(!_imp) return;
+  const minM=Math.max(1,parseInt(document.getElementById('imp-may').value)||6);
+  const negCero=document.getElementById('imp-neg').checked, omitir=document.getElementById('imp-dud').checked;
+  const nombres={}; document.querySelectorAll('.imp-cat').forEach(i=>{ nombres[i.dataset.k]=i.value.trim()||'General'; });
+  const existentes=new Set(S.productos.map(p=>String(p.barcode||'').trim()).filter(Boolean));
+  const vistos=new Set(); let omDud=0,omDup=0; const lista=[];
+  for(const x of _imp.items){
+    if(omitir&&_impDudoso(x)){omDud++;continue;}
+    const k=x.cod; if(k&&(existentes.has(k)||vistos.has(k))){omDup++;continue;} if(k) vistos.add(k);
+    const may=(x.may>0&&x.may<x.ven)?x.may:0;
+    lista.push({nombre:x.nom,categoria:_imp.hayCat?(nombres[x.cat]||'General'):'General',tipo:'unidad',barcode:k,compra:x.com,venta:x.ven,min:x.min,precioMayor:may,cantMinMayor:may>0?minM:0,stock:(negCero&&x.can<0)?0:x.can});
+  }
+  if(!lista.length){ document.getElementById('imp-res').innerHTML='No hay productos nuevos para cargar.'; return; }
+  if(!confirm('Se van a cargar '+lista.length+' productos. ¿Continuar?')) return;
+  const btn=document.getElementById('imp-go'); btn.disabled=true; const res=document.getElementById('imp-res'); let ok=0,fallos=0;
+  for(let i=0;i<lista.length;i+=20){
+    const lote=lista.slice(i,i+20);
+    await Promise.all(lote.map(async d=>{ try{ const id=await agregarDoc('productos',d); if(!S.productos.some(x=>x._id===id)) S.productos.push({_id:id,...d}); ok++; }catch(e){ fallos++; console.warn('import',d.nombre,e); } }));
+    res.innerHTML='Cargando… '+Math.min(i+20,lista.length)+' de '+lista.length;
+  }
+  btn.disabled=false; renderInv();
+  res.innerHTML='✅ <b>'+ok+'</b> productos cargados'+(fallos?' · ⚠️ '+fallos+' fallaron':'')+(omDup?' · '+omDup+' ya existían':'')+(omDud?' · '+omDud+' omitidos por datos dudosos':'');
+  toast('Cargados '+ok+' productos');
+};
+
 window.abrirMo = (id) => document.getElementById(id).classList.add('open');
 window.cerrarMo= (id) => document.getElementById(id).classList.remove('open');
 document.addEventListener('DOMContentLoaded', () => {
@@ -4273,7 +4370,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
     </div>
 
     <div class="page" id="page-inventario">
-      <div class="ph"><div><div class="pt">Inventario</div><div class="ps">Productos de tu negocio</div></div><div style="display:flex;gap:8px"><button class="btn" style="background:var(--a-l);color:var(--a-d);border:1px solid var(--a-d);font-weight:600" onclick="exportarInventarioExcel()">📥 Excel</button><button class="btn bp" id="btn-agregar-prod" onclick="abrirModalProd()">+ Agregar</button></div></div>
+      <div class="ph"><div><div class="pt">Inventario</div><div class="ps">Productos de tu negocio</div></div><div style="display:flex;gap:8px"><button class="btn" id="btn-importar" onclick="abrirImportar()">📥 Cargar desde Excel</button><button class="btn" style="background:var(--a-l);color:var(--a-d);border:1px solid var(--a-d);font-weight:600" onclick="exportarInventarioExcel()">📥 Excel</button><button class="btn bp" id="btn-agregar-prod" onclick="abrirModalProd()">+ Agregar</button></div></div>
       <div class="card">
         <div style="display:flex;gap:9px;margin-bottom:13px;flex-wrap:wrap">
           <div class="pos-wrap" style="flex:1;min-width:160px"><input class="fi" id="inv-q" placeholder="🔍 Buscar por nombre o código de barras..." oninput="invBuscar()"></div>
@@ -4754,6 +4851,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
   </div>
 </div></div>
 
+<div class="mo" id="mo-imp"><div class="md" id="mo-imp-body" style="width:640px;max-width:96vw;max-height:90vh;overflow:auto"></div></div>
 <div class="mo" id="mo-fab"><div class="md" id="mo-fab-body" style="width:480px"></div></div>
 
 <!-- MODAL CIERRE CAJA MENOR -->
@@ -4841,4 +4939,11 @@ window.switchRepTab = function(tab) {
   var bm = document.getElementById('tab-mes-btn');
   if(ts) ts.style.display = tab==='semana' ? 'block' : 'none';
   if(tm) tm.style.display = tab==='mes' ? 'block' : 'none';
-  if(bs) { bs.style.color = tab==='semana' ? 'var(--accent)' : 'var(--t3)'; bs.style.borderBottomColor = tab==='semana' ? 'var
+  if(bs) { bs.style.color = tab==='semana' ? 'var(--accent)' : 'var(--t3)'; bs.style.borderBottomColor = tab==='semana' ? 'var(--accent)' : 'transparent'; }
+  if(bm) { bm.style.color = tab==='mes' ? 'var(--accent)' : 'var(--t3)'; bm.style.borderBottomColor = tab==='mes' ? 'var(--accent)' : 'transparent'; }
+  if(tab === 'mes' && window.initGananciaMes) window.initGananciaMes();
+};
+</script>
+
+</body>
+</html>
