@@ -3588,7 +3588,7 @@ window.fabGuardarItem=async function(id){
     if(id){ await guardarDoc('fab_items',id,data); Object.assign(fabItem(id),data); }
     else{
       data.stock=parseFloat(document.getElementById('fm-stock').value)||0;
-      const nid=await agregarDoc('fab_items',data); fabF().items.push({_id:nid,...data});
+      const nid=await agregarDoc('fab_items',data); { if(!fabF().items.some(x=>x._id===nid)) fabF().items.push({_id:nid,...data}); };
     }
     cerrarMo('mo-fab'); renderFab(); toast('Ítem guardado');
   }catch(e){toast('Error: '+e.message,false);}
@@ -3695,7 +3695,7 @@ window.fabGuardarReceta=async function(){
   const data={nombre,base,ings};
   try{
     if(_fabRec.id){ await guardarDoc('fab_recetas',_fabRec.id,data); Object.assign(fabF().recetas.find(x=>x._id===_fabRec.id),data); }
-    else{ const nid=await agregarDoc('fab_recetas',data); fabF().recetas.push({_id:nid,...data}); }
+    else{ const nid=await agregarDoc('fab_recetas',data); { if(!fabF().recetas.some(x=>x._id===nid)) fabF().recetas.push({_id:nid,...data}); }; }
     cerrarMo('mo-fab'); renderFab(); toast('Receta guardada');
   }catch(e){toast('Error: '+e.message,false);}
 };
@@ -3769,7 +3769,7 @@ window.fabGuardarLote=async function(){
     const data={codigo,recetaId:c.r._id,producto:c.r.nombre,litrosInicial:c.lit,litros:c.lit,costoTotal:Math.round(c.costo*100)/100,
       fecha:document.getElementById('fm-fecha').value||hoy(),hora:fabHora(),estado:'abierto',
       consumo:c.lineas.map(l=>({itemId:l.itemId,cant:l.need})),usuario:fabUser()};
-    const id=await agregarDoc('fab_tanques',data); f.tanques.push({_id:id,...data});
+    const id=await agregarDoc('fab_tanques',data); { if(!f.tanques.some(x=>x._id===id)) f.tanques.push({_id:id,...data}); };
     cerrarMo('mo-fab'); renderFab(); toast('Lote '+codigo+' creado: '+fabQ(c.lit,'L'));
   }catch(e){toast('Error: '+e.message,false);}
 };
@@ -3849,7 +3849,7 @@ window.fabGuardarLlen=async function(){
     const data={fecha:hoy(),hora:fabHora(),tanqueId:c.t._id,codigo:c.t.codigo,recetaId:c.t.recetaId,producto:c.t.producto,
       envaseId:c.e._id,envaseNombre:c.e.nombre,capMl:c.e.capMl,tarros:c.n,litros:c.litros,
       costoLitro:Math.round(c.costoLitro*100)/100,costoTarro:Math.round(c.costoTarro*100)/100,consumo,estado:'pendiente',usuario:fabUser()};
-    const id=await agregarDoc('fab_llenados',data); fabF().llenados.push({_id:id,...data});
+    const id=await agregarDoc('fab_llenados',data); { if(!fabF().llenados.some(x=>x._id===id)) fabF().llenados.push({_id:id,...data}); };
     cerrarMo('mo-fab'); renderFab(); toast('Llenado registrado: '+c.n+' tarros (pendiente de confirmar)');
   }catch(e){toast('Error: '+e.message,false);}
 };
@@ -3896,7 +3896,7 @@ window.fabGuardarGranel=async function(){
     await guardarDoc('fab_tanques',c.t._id,{litros:c.t.litros,estado:c.t.estado});
     const data={fecha:hoy(),hora:fabHora(),tipo:'granel',tanqueId:c.t._id,codigo:c.t.codigo,recetaId:c.t.recetaId,producto:c.t.producto,
       litros:c.lit,costoLitro:Math.round(c.costoLitro*100)/100,consumo:[],estado:'pendiente',usuario:fabUser()};
-    const id=await agregarDoc('fab_llenados',data); fabF().llenados.push({_id:id,...data});
+    const id=await agregarDoc('fab_llenados',data); { if(!fabF().llenados.some(x=>x._id===id)) fabF().llenados.push({_id:id,...data}); };
     cerrarMo('mo-fab'); renderFab(); toast('Traspaso registrado: '+fabQ(c.lit,'L')+' a granel (pendiente de confirmar)');
   }catch(e){toast('Error: '+e.message,false);}
 };
@@ -3922,7 +3922,7 @@ window.fabGuardarTraspaso=async function(id){
     await fabSetStock(id,-c);
     const data={fecha:hoy(),hora:fabHora(),tipo:'materia',codigo:'Bodega',itemId:id,producto:i.nombre,cantidad:c,unidad:i.unidad,
       costoUnidad:i.costo,consumo:[{itemId:id,cant:c}],estado:'pendiente',usuario:fabUser()};
-    const nid=await agregarDoc('fab_llenados',data); fabF().llenados.push({_id:nid,...data});
+    const nid=await agregarDoc('fab_llenados',data); { if(!fabF().llenados.some(x=>x._id===nid)) fabF().llenados.push({_id:nid,...data}); };
     cerrarMo('mo-fab'); renderFab(); toast('Traspaso registrado: '+fabQ(c,i.unidad)+' (pendiente de confirmar)');
   }catch(e){toast('Error: '+e.message,false);}
 };
@@ -4043,7 +4043,7 @@ window.fabGuardarPerd=async function(){
       await fabSetStock(p.obj._id,-p.c);
       Object.assign(data,{itemId:p.obj._id,nombre:p.obj.nombre,tipoItem:p.obj.tipo});
     }
-    const id=await agregarDoc('fab_perdidas',data); fabF().perdidas.push({_id:id,...data});
+    const id=await agregarDoc('fab_perdidas',data); { if(!fabF().perdidas.some(x=>x._id===id)) fabF().perdidas.push({_id:id,...data}); };
     cerrarMo('mo-fab'); renderFab(); toast('Pérdida registrada');
   }catch(e){toast('Error: '+e.message,false);}
 };
@@ -4157,6 +4157,16 @@ window.eliminarFabricante=async function(email){
   await setDoc(cfgDoc(),{fabricantes:S.config.fabricantes},{merge:true});
   renderFabricantesCfg(); toast('Empleado quitado');
 };
+
+// Evita que un doble clic guarde dos veces (lotes, llenados, entradas, pérdidas, traspasos…)
+['fabGuardarItem','fabGuardarEntrada','fabGuardarReceta','fabGuardarLote','fabGuardarLlen','fabGuardarGranel','fabGuardarPerd','fabGuardarTraspaso','fabGuardarKit'].forEach(n=>{
+  const orig=window[n]; if(typeof orig!=='function') return;
+  window[n]=async function(...a){
+    if(window._fabOcupado) return;
+    window._fabOcupado=true;
+    try{ return await orig.apply(this,a); } finally{ window._fabOcupado=false; }
+  };
+});
 
 </script>
 <script>
