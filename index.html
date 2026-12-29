@@ -266,9 +266,12 @@ function aplicarRol() {
   // Ir a pedidos si es vendedor
   const navFab=document.getElementById('nav-fabrica');
   if(navFab) navFab.style.display = esVendedor ? 'none' : 'flex';
+  const navInv=document.getElementById('nav-inventario'); if(navInv) navInv.style.display='flex';
   if(S.rol==='fabrica'){
-    // El empleado de fábrica solo ve el módulo Fábrica
-    document.querySelectorAll('.nav-item').forEach(el=>{ el.style.display = el.dataset.page==='fabrica' ? 'flex' : 'none'; });
+    // El empleado de fábrica ve el módulo Fábrica y el Inventario de la tienda (solo lectura, sin costos)
+    document.querySelectorAll('.nav-item').forEach(el=>{ el.style.display = (el.dataset.page==='fabrica'||el.dataset.page==='inventario') ? 'flex' : 'none'; });
+    if(pInv) pInv.classList.add('solo-lectura');
+    if(btnAgregar) btnAgregar.style.display='none';
     goTo('fabrica');
     return;
   }
@@ -4838,11 +4841,4 @@ window.switchRepTab = function(tab) {
   var bm = document.getElementById('tab-mes-btn');
   if(ts) ts.style.display = tab==='semana' ? 'block' : 'none';
   if(tm) tm.style.display = tab==='mes' ? 'block' : 'none';
-  if(bs) { bs.style.color = tab==='semana' ? 'var(--accent)' : 'var(--t3)'; bs.style.borderBottomColor = tab==='semana' ? 'var(--accent)' : 'transparent'; }
-  if(bm) { bm.style.color = tab==='mes' ? 'var(--accent)' : 'var(--t3)'; bm.style.borderBottomColor = tab==='mes' ? 'var(--accent)' : 'transparent'; }
-  if(tab === 'mes' && window.initGananciaMes) window.initGananciaMes();
-};
-</script>
-
-</body>
-</html>
+  if(bs) { bs.style.color = tab==='semana' ? 'var(--accent)' : 'var(--t3)'; bs.style.borderBottomColor = tab==='semana' ? 'var
