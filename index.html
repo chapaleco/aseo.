@@ -4088,8 +4088,16 @@ window.fabModalConfirmar=function(id){
 window.fabDestCambio=function(){ document.getElementById('fm-nuevo-w').style.display=document.getElementById('fm-dest').value==='__nuevo'?'block':'none'; };
 window.fabGuardarConfirm=async function(id){
   const l=fabF().llenados.find(x=>x._id===id);
-  const dest=document.getElementById('fm-dest').value;
+  if(!l||l.estado!=='pendiente'||window._fabConfirmando) return;   // evita doble clic / doble confirmación
+  window._fabConfirmando=true;
+  let dest=document.getElementById('fm-dest').value;
   try{
+    // si ya existe un producto con ese nombre en la tienda, se suma ahí en vez de crear otro igual
+    if(dest==='__nuevo'){
+      const nn=(document.getElementById('fm-pn').value||'').trim().toLowerCase();
+      const ya=nn&&S.productos.find(x=>String(x.nombre||'').trim().toLowerCase()===nn);
+      if(ya) dest=ya._id;
+    }
     let prodId=dest;
     if(dest==='__nuevo'){
       const nombre=document.getElementById('fm-pn').value.trim();
@@ -4121,6 +4129,7 @@ window.fabGuardarConfirm=async function(id){
     if(l.tipo==='materia'){ const it=fabItem(l.itemId); if(it){ it.destinoTienda=prodId; await guardarDoc('fab_items',it._id,{destinoTienda:prodId}); } }
     await window.recalcKits(); cerrarMo('mo-fab'); renderFab(); toast('✅ '+fabLlenTxt(l)+' pasaron al inventario de la tienda');
   }catch(e){toast('Error: '+e.message,false);}
+  finally{ window._fabConfirmando=false; }
 };
 window.fabRechazar=async function(id){
   if(!confirm('¿Rechazar este llenado? Todo vuelve al tanque y a la bodega.'))return;
