@@ -3477,10 +3477,23 @@ function fabFactor(from,to){
 function fabHora(){return new Date().toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'});}
 function fabModal(html){ document.getElementById('mo-fab-body').innerHTML=html; abrirMo('mo-fab'); }
 
+let _tFab=null;
+function refrescarFabVivo(){
+  clearTimeout(_tFab);
+  _tFab=setTimeout(()=>{
+    try{
+      const f=fabF();
+      f.items=S.fab_items; f.recetas=S.fab_recetas; f.tanques=S.fab_tanques; f.llenados=S.fab_llenados; f.perdidas=S.fab_perdidas;
+      actualizarBadgeFab();
+      const act=document.querySelector('.page.active');
+      if(act&&act.id==='page-fabrica'&&!document.querySelector('#mo-fab.open')) renderFab();
+    }catch(e){ console.warn('fab vivo',e); }
+  },150);
+}
 async function cargarFab(){
   const f=fabF();
-  const r=await Promise.all(FAB_COLS.map(c=>leerCol(c).catch(()=>[])));
-  [f.items,f.recetas,f.tanques,f.llenados,f.perdidas]=r;
+  await Promise.all(FAB_COLS.map(c=>escucharCol(c,c,refrescarFabVivo).catch(()=>{ S[c]=[]; })));
+  f.items=S.fab_items||[]; f.recetas=S.fab_recetas||[]; f.tanques=S.fab_tanques||[]; f.llenados=S.fab_llenados||[]; f.perdidas=S.fab_perdidas||[];
   f.cargado=true;
   actualizarBadgeFab();
 }
@@ -4935,15 +4948,4 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
 window.switchRepTab = function(tab) {
   var ts = document.getElementById('tab-semana');
   var tm = document.getElementById('tab-mes');
-  var bs = document.getElementById('tab-semana-btn');
-  var bm = document.getElementById('tab-mes-btn');
-  if(ts) ts.style.display = tab==='semana' ? 'block' : 'none';
-  if(tm) tm.style.display = tab==='mes' ? 'block' : 'none';
-  if(bs) { bs.style.color = tab==='semana' ? 'var(--accent)' : 'var(--t3)'; bs.style.borderBottomColor = tab==='semana' ? 'var(--accent)' : 'transparent'; }
-  if(bm) { bm.style.color = tab==='mes' ? 'var(--accent)' : 'var(--t3)'; bm.style.borderBottomColor = tab==='mes' ? 'var(--accent)' : 'transparent'; }
-  if(tab === 'mes' && window.initGananciaMes) window.initGananciaMes();
-};
-</script>
-
-</body>
-</html>
+  var bs = document.getElementById
