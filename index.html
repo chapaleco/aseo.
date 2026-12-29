@@ -4948,4 +4948,15 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
 window.switchRepTab = function(tab) {
   var ts = document.getElementById('tab-semana');
   var tm = document.getElementById('tab-mes');
-  var bs = document.getElementById
+  var bs = document.getElementById('tab-semana-btn');
+  var bm = document.getElementById('tab-mes-btn');
+  if(ts) ts.style.display = tab==='semana' ? 'block' : 'none';
+  if(tm) tm.style.display = tab==='mes' ? 'block' : 'none';
+  if(bs) { bs.style.color = tab==='semana' ? 'var(--accent)' : 'var(--t3)'; bs.style.borderBottomColor = tab==='semana' ? 'var(--accent)' : 'transparent'; }
+  if(bm) { bm.style.color = tab==='mes' ? 'var(--accent)' : 'var(--t3)'; bm.style.borderBottomColor = tab==='mes' ? 'var(--accent)' : 'transparent'; }
+  if(tab === 'mes' && window.initGananciaMes) window.initGananciaMes();
+};
+</script>
+
+</body>
+</html>
