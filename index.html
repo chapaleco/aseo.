@@ -3467,7 +3467,7 @@ const fabEsc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').
 const fabUser=()=>auth.currentUser?.email||'';
 const fabCapTxt=ml=>ml>=1000?fabR3(ml/1000)+' L':fabR3(ml)+' ml';
 const esDuenoFab=()=>S.rol!=='fabrica';
-const fabLlenTxt=l=>l.tipo==='granel'?fabQ(l.litros,'L')+' a granel':l.tipo==='materia'?fabQ(l.cantidad,l.unidad)+' (materia prima)':l.tarros+' × '+fabCapTxt(l.capMl);
+const fabLlenTxt=l=>l.tipo==='granel'?fabQ(l.litros,'L')+' a granel':l.tipo==='materia'?fabQ(l.cantidad,l.unidad)+' (de bodega)':l.tarros+' × '+fabCapTxt(l.capMl);
 // cuántas unidades "to" hay en 1 unidad "from" (0 si no son compatibles)
 function fabFactor(from,to){
   if(from===to) return 1;
@@ -3539,7 +3539,7 @@ function fabHtmlInv(){
       <td><span class="badge" style="background:var(--s2)">${FAB_TIPOS[i.tipo]||i.tipo}</span></td>
       <td style="font-weight:600;${bajo?'color:var(--danger)':''}">${fabQ(i.stock,i.unidad)}${bajo?' ⚠️':''}</td>
       <td>${fmt(i.costo)}/${i.unidad}</td><td>${fmt(i.stock*i.costo)}</td>
-      <td style="white-space:nowrap"><button class="btn bsm bp" onclick="fabModalEntrada('${i._id}')">+ Entrada</button> ${i.tipo==='materia'?`<button class="btn bsm" onclick="fabModalTraspaso('${i._id}')">➡️ Tienda</button> `:''}<button class="btn bsm" onclick="fabModalItem('${i._id}')">✏️</button> <button class="btn bsm bd" onclick="fabBorrarItem('${i._id}')">🗑</button></td></tr>`;
+      <td style="white-space:nowrap"><button class="btn bsm bp" onclick="fabModalEntrada('${i._id}')">+ Entrada</button> <button class="btn bsm" onclick="fabModalTraspaso('${i._id}')">➡️ Tienda</button> <button class="btn bsm" onclick="fabModalItem('${i._id}')">✏️</button> <button class="btn bsm bd" onclick="fabBorrarItem('${i._id}')">🗑</button></td></tr>`;
   }).join('');
   const total=f.items.reduce((a,i)=>a+i.stock*i.costo,0);
   return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
