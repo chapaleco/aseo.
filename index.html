@@ -515,6 +515,75 @@ window.impCargar=async function(){
   toast('Cargados '+ok+' productos');
 };
 
+
+// ══════════════════════════════════════════
+//  EMPACAR: del granel a paquetes (ej. bulto de bicarbonato → bolsas de 1 kg)
+// ══════════════════════════════════════════
+const _empUni=u=>({kg:['kg','g'],g:['g','kg'],L:['L','ml'],ml:['ml','L']}[u]||[u]);
+const _empFac=(de,a)=> de===a?1:({'kg>g':1000,'g>kg':0.001,'L>ml':1000,'ml>L':0.001}[de+'>'+a]||0);
+window.abrirEmpacar=function(id){
+  const p=S.productos.find(x=>x._id===id); if(!p) return;
+  const pal=String(p.nombre||'').trim().split(/\s+/)[0].toLowerCase();
+  const dests=S.productos.filter(x=>x.tipo==='unidad'&&pal&&String(x.nombre||'').toLowerCase().includes(pal)).slice(0,30);
+  document.getElementById('mo-emp-body').innerHTML=`<div class="mt2">📦 Empacar: ${p.nombre}</div>
+  <div style="font-size:12px;color:var(--t3);margin-bottom:8px">En granel hay: <b>${p.stock} ${p.unidad}</b> · costo ${fmt(p.compra)}/${p.unidad}</div>
+  <div class="form-row">
+    <div class="fg"><label class="fl">Tamaño de cada paquete *</label><input class="fi" id="emp-tam" type="number" min="0" step="any" value="1" oninput="empPrev('${id}')"></div>
+    <div class="fg"><label class="fl">Unidad</label><select class="fi" id="emp-uni" onchange="empPrev('${id}')">${_empUni(p.unidad).map(u=>`<option>${u}</option>`).join('')}</select></div>
+  </div>
+  <div class="form-row mt8">
+    <div class="fg"><label class="fl">¿Cuántos paquetes? *</label><input class="fi" id="emp-n" type="number" min="1" step="1" oninput="empPrev('${id}')"></div>
+    <div class="fg"><label class="fl">Costo de la bolsa ($) por paquete</label><input class="fi" id="emp-bolsa" type="number" min="0" step="any" value="0" oninput="empPrev('${id}')"></div>
+  </div>
+  <div class="fg mt8"><label class="fl">Pasan al producto</label><select class="fi" id="emp-dest" onchange="empDest()"><option value="__nuevo">➕ Producto nuevo</option>${dests.map(d=>`<option value="${d._id}">${d.nombre} (hay ${d.stock})</option>`).join('')}</select></div>
+  <div id="emp-nuevo" class="form-row mt8">
+    <div class="fg"><label class="fl">Nombre del paquete *</label><input class="fi" id="emp-nom" value="${(p.nombre||'').trim()} 1 kg"></div>
+    <div class="fg"><label class="fl">Precio de venta ($) *</label><input class="fi" id="emp-pv" type="number" min="0" step="any"></div>
+  </div>
+  <div id="emp-prev" style="font-size:12px;margin-top:8px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-emp')">Cancelar</button><button class="btn bp" onclick="guardarEmpacar('${id}')">Empacar</button></div>`;
+  abrirMo('mo-emp'); empPrev(id);
+};
+window.empDest=function(){ document.getElementById('emp-nuevo').style.display=document.getElementById('emp-dest').value==='__nuevo'?'':'none'; };
+function _empCalc(id){
+  const p=S.productos.find(x=>x._id===id);
+  const tam=parseFloat(document.getElementById('emp-tam').value)||0, uni=document.getElementById('emp-uni').value;
+  const n=parseInt(document.getElementById('emp-n').value)||0, bolsa=parseFloat(document.getElementById('emp-bolsa').value)||0;
+  const k=_empFac(uni,p.unidad); const gasta=tam*k*n; const costoPaq=Math.round((tam*k*(p.compra||0)+bolsa)*100)/100;
+  return {p,tam,n,gasta:Math.round(gasta*1000)/1000,costoPaq,uni};
+}
+window.empPrev=function(id){
+  const c=_empCalc(id); const el=document.getElementById('emp-prev'); if(!el) return;
+  if(!(c.tam>0&&c.n>0)){ el.innerHTML=''; return; }
+  const falta=c.gasta>c.p.stock;
+  el.innerHTML=`Se gastan <b>${c.gasta} ${c.p.unidad}</b> del granel (quedan ${Math.round((c.p.stock-c.gasta)*1000)/1000}) · costo por paquete <b>${fmt(c.costoPaq)}</b>`+(falta?`<div style="color:var(--danger);margin-top:4px">⚠️ En granel solo hay ${c.p.stock} ${c.p.unidad}</div>`:'');
+};
+window.guardarEmpacar=async function(id){
+  if(window._empBusy) return;
+  const c=_empCalc(id); const p=c.p;
+  if(!(c.tam>0)||!(c.n>0)){ toast('Escribe el tamaño y cuántos paquetes',false); return; }
+  if(c.gasta>p.stock){ toast('No alcanza el granel: hay '+p.stock+' '+p.unidad,false); return; }
+  const dest=document.getElementById('emp-dest').value;
+  window._empBusy=true;
+  try{
+    if(dest==='__nuevo'){
+      const nombre=document.getElementById('emp-nom').value.trim(), venta=parseFloat(document.getElementById('emp-pv').value);
+      if(!nombre){ toast('Escribe el nombre del paquete',false); return; }
+      if(!(venta>0)){ toast('Escribe el precio de venta',false); return; }
+      const data={nombre,categoria:p.categoria||'General',tipo:'unidad',barcode:'',compra:c.costoPaq,venta,min:0,precioMayor:0,cantMinMayor:0,stock:c.n};
+      await ajustarStock(p,-c.gasta);
+      const nid=await agregarDoc('productos',data); if(!S.productos.some(x=>x._id===nid)) S.productos.push({_id:nid,...data});
+    }else{
+      const q=S.productos.find(x=>x._id===dest); if(!q){ toast('No encontré el producto',false); return; }
+      const st=(q.stock||0)+c.n; const compra=Math.round((((q.stock||0)*(q.compra||0))+c.n*c.costoPaq)/st*100)/100;
+      await ajustarStock(p,-c.gasta);
+      await ajustarStock(q,c.n); q.compra=compra; await guardarDoc('productos',q._id,{compra});
+    }
+    cerrarMo('mo-emp'); renderInv(); toast('✅ '+c.n+' paquete(s) de '+c.tam+' '+c.uni+' listos');
+  }catch(e){ toast('Error: '+e.message,false); }
+  finally{ window._empBusy=false; }
+};
+
 window.abrirMo = (id) => document.getElementById(id).classList.add('open');
 window.cerrarMo= (id) => document.getElementById(id).classList.remove('open');
 document.addEventListener('DOMContentLoaded', () => {
@@ -727,6 +796,7 @@ function renderInv() {
       <td><div style="display:flex;gap:5px">
         <button class="btn bsm" onclick="editarProd('${p._id}')">✏️</button>
         <button class="btn bsm" onclick="addStock('${p._id}')">+</button>
+        ${p.tipo==='granel'?`<button class="btn bsm" title="Empacar en bolsas o paquetes" onclick="abrirEmpacar('${p._id}')">📦 Empacar</button>`:''}
         <button class="btn bsm bd" onclick="elimProd('${p._id}')">🗑</button>
       </div></td>
     </tr>`).join('')+(_tot>_vis.length?`<tr><td colspan="8" style="text-align:center;padding:12px;color:var(--t3)">Mostrando ${_vis.length} de ${_tot} · <button class="btn bsm" onclick="invMas()">Mostrar 100 más</button></td></tr>`:`<tr><td colspan="8" style="text-align:center;padding:8px;color:var(--t3);font-size:11px">${_tot} producto${_tot===1?'':'s'}</td></tr>`):'<tr><td colspan="8" style="text-align:center;color:var(--t3);padding:18px">Sin productos</td></tr>';
@@ -4883,6 +4953,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
   </div>
 </div></div>
 
+<div class="mo" id="mo-emp"><div class="md" id="mo-emp-body" style="width:480px;max-width:96vw;max-height:90vh;overflow:auto"></div></div>
 <div class="mo" id="mo-imp"><div class="md" id="mo-imp-body" style="width:640px;max-width:96vw;max-height:90vh;overflow:auto"></div></div>
 <div class="mo" id="mo-fab"><div class="md" id="mo-fab-body" style="width:480px"></div></div>
 
