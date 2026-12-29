@@ -238,8 +238,9 @@ async function cargarDatos() {
     } catch(e) { console.log('saldoBase no inicializado aún'); }
     const email = auth.currentUser?.email||'';
     const vendedores = S.config.vendedores||[];
-    S.rol = vendedores.includes(email) ? 'vendedor' : 'dueno';
+    S.rol = vendedores.includes(email) ? 'vendedor' : ((S.config.fabricantes||[]).includes(email) ? 'fabrica' : 'dueno');
     aplicarRol();
+    if(S.rol!=='vendedor') { try{ await cargarFab(); if(S.rol==='fabrica') renderFab(); }catch(e){ console.log('fábrica',e); } }
   } catch(e) { toast('Error cargando datos: '+e.message, false); }
   mostrarCargando(false);
 
@@ -263,6 +264,14 @@ function aplicarRol() {
   const btnAgregar = document.getElementById('btn-agregar-prod');
   if(btnAgregar) btnAgregar.style.display = esVendedor ? 'none' : 'inline-flex';
   // Ir a pedidos si es vendedor
+  const navFab=document.getElementById('nav-fabrica');
+  if(navFab) navFab.style.display = esVendedor ? 'none' : 'flex';
+  if(S.rol==='fabrica'){
+    // El empleado de fábrica solo ve el módulo Fábrica
+    document.querySelectorAll('.nav-item').forEach(el=>{ el.style.display = el.dataset.page==='fabrica' ? 'flex' : 'none'; });
+    goTo('fabrica');
+    return;
+  }
   if(esVendedor) goTo('pedidos');
 }
 
@@ -339,6 +348,7 @@ window.goTo = function(p) {
   if(p==='cajaMayor') renderCajaMayor();
   if(p==='proveedores') renderProveedores();
   if(p==='config') renderConfig();
+  if(p==='fabrica') renderFab();
   if(p==='pedidos') renderPedidos();
   if(p==='cotizacion') {/* página estática, no necesita render */}
 };
@@ -1031,8 +1041,14 @@ async function descontarStock() {
   for(const c of S.carrito){
     const p=S.productos.find(x=>x._id===c._id);
     if(!p)continue;
+    if(p.kit){
+      for(const k of p.kit){ const q=S.productos.find(x=>x._id===k.prodId); if(q) await ajustarStock(q, -k.cant*c.qty); }
+      p.stock=Math.max(0,p.stock-c.qty);
+      continue;
+    }
     await ajustarStock(p, p.tipo==='granel'?-c.cantGranel:-c.qty);
   }
+  if(window.recalcKits) await window.recalcKits();
 }
 
 window.calcVueltos = function() {
@@ -1674,6 +1690,7 @@ function renderConfig(){
           <button class="btn bsm bd" onclick="eliminarVendedor('${v}')">Quitar</button>
         </div>`).join('')
     : '<div style="font-size:12px;color:var(--t3);padding:6px 0">Sin vendedores registrados</div>';
+  if(window.renderFabricantesCfg) renderFabricantesCfg();
 }
 window.renderConfig=renderConfig;
 
@@ -3335,6 +3352,690 @@ document.addEventListener('click',e=>{
     });
   }
 });
+
+// ══════════════════════════════════════════
+//  FÁBRICA Y BODEGA
+//  Colecciones: fab_items, fab_recetas, fab_tanques, fab_llenados, fab_perdidas
+// ══════════════════════════════════════════
+const FAB_COLS=['fab_items','fab_recetas','fab_tanques','fab_llenados','fab_perdidas'];
+const FAB_TIPOS={materia:'Materia prima',envase:'Envase',tapa:'Tapa',etiqueta:'Etiqueta'};
+const FAB_UNIDADES=['kg','g','L','ml','unidad'];
+function fabF(){ if(!S.fab) S.fab={items:[],recetas:[],tanques:[],llenados:[],perdidas:[],tab:'inv',cargado:false}; return S.fab; }
+const fabR3=n=>Math.round((Number(n)||0)*1000)/1000;
+const fabQ=(n,u)=>Number(fabR3(n)).toLocaleString('es-CO',{maximumFractionDigits:3})+' '+(u||'');
+const fabEsc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+const fabUser=()=>auth.currentUser?.email||'';
+const fabCapTxt=ml=>ml>=1000?fabR3(ml/1000)+' L':fabR3(ml)+' ml';
+const esDuenoFab=()=>S.rol!=='fabrica';
+const fabLlenTxt=l=>l.tipo==='granel'?fabQ(l.litros,'L')+' a granel':l.tipo==='materia'?fabQ(l.cantidad,l.unidad)+' (materia prima)':l.tarros+' × '+fabCapTxt(l.capMl);
+// cuántas unidades "to" hay en 1 unidad "from" (0 si no son compatibles)
+function fabFactor(from,to){
+  if(from===to) return 1;
+  const t={'kg>g':1000,'g>kg':0.001,'L>ml':1000,'ml>L':0.001};
+  return t[from+'>'+to]||0;
+}
+function fabHora(){return new Date().toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'});}
+function fabModal(html){ document.getElementById('mo-fab-body').innerHTML=html; abrirMo('mo-fab'); }
+
+async function cargarFab(){
+  const f=fabF();
+  const r=await Promise.all(FAB_COLS.map(c=>leerCol(c).catch(()=>[])));
+  [f.items,f.recetas,f.tanques,f.llenados,f.perdidas]=r;
+  f.cargado=true;
+  actualizarBadgeFab();
+}
+function actualizarBadgeFab(){
+  const b=document.getElementById('badge-fab'); if(!b)return;
+  const n=esDuenoFab()?fabF().llenados.filter(l=>l.estado==='pendiente').length:0;
+  b.textContent=n; b.style.display=n?'inline-block':'none';
+}
+const fabItem=id=>fabF().items.find(x=>x._id===id);
+const fabTanque=id=>fabF().tanques.find(x=>x._id===id);
+function fabPerdidaLitros(t){ return fabF().perdidas.filter(p=>p.tipo==='producto'&&p.tanqueId===t._id).reduce((a,p)=>a+(p.cantidad||0),0); }
+// Costo por litro REAL: el costo del lote se reparte solo entre los litros que no se perdieron
+function fabCostoLitro(t){ const base=(t.litrosInicial||0)-fabPerdidaLitros(t); return base>0?(t.costoTotal||0)/base:0; }
+async function fabSetStock(itemId,delta){
+  const it=fabItem(itemId); if(!it)return;
+  it.stock=fabR3((it.stock||0)+delta);
+  await guardarDoc('fab_items',itemId,{stock:it.stock});
+}
+
+// ───────── Render principal ─────────
+window.renderFab=async function(){
+  const f=fabF();
+  if(!f.cargado) await cargarFab();
+  const dueno=esDuenoFab();
+  const pend=f.llenados.filter(l=>l.estado==='pendiente').length;
+  const tabs=[['inv','📦 Inventario'],['rec','📋 Recetas'],['tan','🛢️ Tanques y lotes'],['llen','🧴 Llenado'],['perd','⚠️ Pérdidas']];
+  if(dueno) tabs.push(['conf','✅ Por confirmar'+(pend?' ('+pend+')':'')]);
+  if(!tabs.find(t=>t[0]===f.tab)) f.tab='inv';
+  document.getElementById('fab-tabs').innerHTML=tabs.map(([k,l])=>`<button class="btn ${f.tab===k?'bp':''}" onclick="fabTab('${k}')">${l}</button>`).join('');
+  const fn={inv:fabHtmlInv,rec:fabHtmlRec,tan:fabHtmlTan,llen:fabHtmlLlen,perd:fabHtmlPerd,conf:fabHtmlConf}[f.tab];
+  document.getElementById('fab-body').innerHTML=fn();
+  actualizarBadgeFab();
+};
+window.fabTab=function(t){ fabF().tab=t; renderFab(); };
+const fabVacio=(n,msg)=>`<tr><td colspan="${n}" style="text-align:center;color:var(--t3);padding:18px">${msg}</td></tr>`;
+
+// ───────── 1. INVENTARIO ─────────
+function fabHtmlInv(){
+  const f=fabF();
+  const filas=[...f.items].sort((a,b)=>(a.tipo+a.nombre).localeCompare(b.tipo+b.nombre)).map(i=>{
+    const bajo=i.min>0&&i.stock<=i.min;
+    return `<tr><td>${fabEsc(i.nombre)}${i.tipo==='envase'&&i.capMl?` <span style="color:var(--t3);font-size:11px">(${fabCapTxt(i.capMl)})</span>`:''}</td>
+      <td><span class="badge" style="background:var(--s2)">${FAB_TIPOS[i.tipo]||i.tipo}</span></td>
+      <td style="font-weight:600;${bajo?'color:var(--danger)':''}">${fabQ(i.stock,i.unidad)}${bajo?' ⚠️':''}</td>
+      <td>${fmt(i.costo)}/${i.unidad}</td><td>${fmt(i.stock*i.costo)}</td>
+      <td style="white-space:nowrap"><button class="btn bsm bp" onclick="fabModalEntrada('${i._id}')">+ Entrada</button> ${i.tipo==='materia'?`<button class="btn bsm" onclick="fabModalTraspaso('${i._id}')">➡️ Tienda</button> `:''}<button class="btn bsm" onclick="fabModalItem('${i._id}')">✏️</button> <button class="btn bsm bd" onclick="fabBorrarItem('${i._id}')">🗑</button></td></tr>`;
+  }).join('');
+  const total=f.items.reduce((a,i)=>a+i.stock*i.costo,0);
+  return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+    <div><div style="font-weight:600;font-size:14px">Materias primas e insumos</div><div style="font-size:12px;color:var(--t3)">Valor en bodega: ${fmt(total)}</div></div>
+    <button class="btn bp" onclick="fabModalItem()">+ Nuevo ítem</button></div>
+    <div class="tw"><table><thead><tr><th>Ítem</th><th>Tipo</th><th>Stock</th><th>Costo</th><th>Valor</th><th></th></tr></thead>
+    <tbody>${filas||fabVacio(6,'Aún no hay ítems. Agrega materias primas, envases, tapas y etiquetas.')}</tbody></table></div></div>`;
+}
+window.fabModalItem=function(id){
+  const i=id?fabItem(id):null;
+  fabModal(`<div class="mt2">${i?'✏️ Editar ítem':'➕ Nuevo ítem'}</div>
+  <div class="fg"><label class="fl">Nombre *</label><input class="fi" id="fm-nom" value="${fabEsc(i?.nombre)}" placeholder="Ej: Sal, Esencia lavanda, Envase 1 L"></div>
+  <div class="form-row mt8">
+    <div class="fg"><label class="fl">Tipo</label><select class="fi" id="fm-tipo" onchange="fabTipoCambio()">${Object.entries(FAB_TIPOS).map(([k,v])=>`<option value="${k}" ${i?.tipo===k?'selected':''}>${v}</option>`).join('')}</select></div>
+    <div class="fg"><label class="fl">Unidad</label><select class="fi" id="fm-uni">${FAB_UNIDADES.map(u=>`<option ${i?.unidad===u?'selected':''}>${u}</option>`).join('')}</select></div>
+  </div>
+  <div class="fg mt8" id="fm-cap-w" style="display:none"><label class="fl">Capacidad del envase (ml) *</label><input class="fi" id="fm-cap" type="number" min="1" value="${i?.capMl||''}" placeholder="Ej: 1000 para 1 litro"></div>
+  <div class="form-row mt8">
+    ${i?'':`<div class="fg"><label class="fl">Stock inicial</label><input class="fi" id="fm-stock" type="number" min="0" step="any" value="0"></div>`}
+    <div class="fg"><label class="fl">Costo por unidad ($) *</label><input class="fi" id="fm-costo" type="number" min="0" step="any" value="${i?.costo??''}" placeholder="Por kg, L, ml o unidad"></div>
+  </div>
+  <div class="fg mt8"><label class="fl">Avisar cuando quede menos de</label><input class="fi" id="fm-min" type="number" min="0" step="any" value="${i?.min||0}"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarItem('${id||''}')">Guardar</button></div>`);
+  fabTipoCambio(true);
+};
+window.fabTipoCambio=function(init){
+  const t=document.getElementById('fm-tipo').value;
+  if(!init&&t!=='materia') document.getElementById('fm-uni').value='unidad';
+  document.getElementById('fm-cap-w').style.display=t==='envase'?'block':'none';
+};
+window.fabGuardarItem=async function(id){
+  const nombre=document.getElementById('fm-nom').value.trim();
+  const tipo=document.getElementById('fm-tipo').value;
+  const unidad=document.getElementById('fm-uni').value;
+  const costo=parseFloat(document.getElementById('fm-costo').value);
+  const min=parseFloat(document.getElementById('fm-min').value)||0;
+  if(!nombre){toast('Escribe el nombre',false);return;}
+  if(isNaN(costo)||costo<0){toast('Escribe el costo por unidad',false);return;}
+  const data={nombre,tipo,unidad,costo,min};
+  if(tipo==='envase'){
+    const cap=parseFloat(document.getElementById('fm-cap').value);
+    if(!cap||cap<=0){toast('Escribe la capacidad del envase en ml',false);return;}
+    data.capMl=cap;
+  }
+  try{
+    if(id){ await guardarDoc('fab_items',id,data); Object.assign(fabItem(id),data); }
+    else{
+      data.stock=parseFloat(document.getElementById('fm-stock').value)||0;
+      const nid=await agregarDoc('fab_items',data); fabF().items.push({_id:nid,...data});
+    }
+    cerrarMo('mo-fab'); renderFab(); toast('Ítem guardado');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+window.fabModalEntrada=function(id){
+  const i=fabItem(id);
+  fabModal(`<div class="mt2">📥 Entrada de ${fabEsc(i.nombre)}</div>
+  <div style="font-size:12px;color:var(--t3);margin-bottom:8px">Stock actual: ${fabQ(i.stock,i.unidad)} · Costo actual: ${fmt(i.costo)}/${i.unidad}</div>
+  <div class="form-row">
+    <div class="fg"><label class="fl">Cantidad que entra (${i.unidad}) *</label><input class="fi" id="fm-cant" type="number" min="0" step="any" oninput="fabEntradaPrev('${id}')"></div>
+    <div class="fg"><label class="fl">Costo por ${i.unidad} ($) *</label><input class="fi" id="fm-costo" type="number" min="0" step="any" value="${i.costo}" oninput="fabEntradaPrev('${id}')"></div>
+  </div>
+  <div id="fm-prev" style="font-size:12px;color:var(--t2)"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarEntrada('${id}')">Agregar al stock</button></div>`);
+};
+function fabEntradaCalc(id){
+  const i=fabItem(id);
+  const c=parseFloat(document.getElementById('fm-cant').value)||0;
+  const k=parseFloat(document.getElementById('fm-costo').value);
+  const nuevo=(c>0&&!isNaN(k))?((i.stock*i.costo)+(c*k))/(i.stock+c):i.costo;
+  return {c,k,nuevo};
+}
+window.fabEntradaPrev=function(id){
+  const i=fabItem(id); const {c,nuevo}=fabEntradaCalc(id);
+  document.getElementById('fm-prev').innerHTML=c>0?`Quedará: <b>${fabQ(i.stock+c,i.unidad)}</b> · costo promedio <b>${fmt(Math.round(nuevo*100)/100)}/${i.unidad}</b>`:'';
+};
+window.fabGuardarEntrada=async function(id){
+  const i=fabItem(id); const {c,k,nuevo}=fabEntradaCalc(id);
+  if(!(c>0)){toast('Escribe la cantidad',false);return;}
+  if(isNaN(k)||k<0){toast('Escribe el costo por unidad',false);return;}
+  i.stock=fabR3(i.stock+c); i.costo=Math.round(nuevo*100)/100;
+  await guardarDoc('fab_items',id,{stock:i.stock,costo:i.costo});
+  cerrarMo('mo-fab'); renderFab(); toast('+'+fabQ(c,i.unidad)+' de '+i.nombre);
+};
+window.fabBorrarItem=async function(id){
+  const i=fabItem(id);
+  if(fabF().recetas.some(r=>r.ings.some(g=>g.itemId===id))){toast('No se puede borrar: está en una receta',false);return;}
+  if(!confirm('¿Borrar "'+i.nombre+'" del inventario de fábrica?'))return;
+  await borrarDoc('fab_items',id); fabF().items=fabF().items.filter(x=>x._id!==id);
+  renderFab(); toast('Ítem borrado');
+};
+
+// ───────── 2. RECETAS ─────────
+function fabCostoReceta(r){ return r.ings.reduce((a,g)=>a+(g.cant||0)*(fabItem(g.itemId)?.costo||0),0); }
+function fabHtmlRec(){
+  const f=fabF();
+  const cards=f.recetas.map(r=>{
+    const costo=fabCostoReceta(r);
+    return `<div class="card" style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap">
+      <div><div style="font-weight:600;font-size:14px">${fabEsc(r.nombre)}</div>
+      <div style="font-size:12px;color:var(--t3)">Receta para ${fabQ(r.base,'L')} · cuesta ${fmt(Math.round(costo))} (${fmt(Math.round(costo/r.base))}/L)</div></div>
+      <div style="white-space:nowrap"><button class="btn bsm" onclick="fabModalKit('${r._id}')">🛒 Vender receta</button> <button class="btn bsm" onclick="fabModalReceta('${r._id}')">✏️ Editar</button> <button class="btn bsm bd" onclick="fabBorrarReceta('${r._id}')">🗑</button></div></div>
+      <div style="font-size:12px;color:var(--t2);margin-top:8px">${r.ings.map(g=>{const it=fabItem(g.itemId);return `• ${fabEsc(it?.nombre||'(borrado)')}: ${fabQ(g.cant,it?.unidad)}`;}).join('<br>')}</div></div>`;
+  }).join('');
+  return `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+    <div style="font-size:12px;color:var(--t3)">Cada receta dice cuánto se gasta de cada materia prima para producir una cantidad base de litros.</div>
+    <button class="btn bp" onclick="fabModalReceta()">+ Nueva receta</button></div>
+    ${cards||'<div class="card" style="text-align:center;color:var(--t3)">Aún no hay recetas.</div>'}`;
+}
+let _fabRec=null;
+window.fabModalReceta=function(id){
+  const r=id?fabF().recetas.find(x=>x._id===id):null;
+  if(!fabF().items.some(i=>i.tipo==='materia')){toast('Primero agrega materias primas en Inventario',false);return;}
+  _fabRec={id:id||'',ings:r?JSON.parse(JSON.stringify(r.ings)):[{itemId:'',cant:''}]};
+  fabModal(`<div class="mt2">${r?'✏️ Editar receta':'📋 Nueva receta'}</div>
+  <div class="fg"><label class="fl">Producto *</label><input class="fi" id="fm-nom" value="${fabEsc(r?.nombre)}" placeholder="Ej: Jabón líquido tipo Ariel"></div>
+  <div class="fg mt8"><label class="fl">Esta receta rinde (litros) *</label><input class="fi" id="fm-base" type="number" min="0" step="any" value="${r?.base||100}" oninput="fabRecCosto()"></div>
+  <div class="fl mt8" style="margin-bottom:0">Ingredientes (para esa cantidad)</div>
+  <div id="fm-ings"></div>
+  <button class="btn bsm mt8" onclick="fabRecAdd()">+ Ingrediente</button>
+  <div id="fm-rec-costo" style="font-size:12px;color:var(--t2);margin-top:10px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarReceta()">Guardar receta</button></div>`);
+  fabRecPintar();
+};
+function fabRecPintar(){
+  const mats=fabF().items.filter(i=>i.tipo==='materia');
+  document.getElementById('fm-ings').innerHTML=_fabRec.ings.map((g,ix)=>{
+    const it=fabItem(g.itemId);
+    return `<div style="display:flex;gap:6px;align-items:center;margin-top:6px">
+      <select class="fi" style="flex:2" onchange="fabRecSet(${ix},'itemId',this.value)"><option value="">— materia prima —</option>${mats.map(m=>`<option value="${m._id}" ${m._id===g.itemId?'selected':''}>${fabEsc(m.nombre)}</option>`).join('')}</select>
+      <input class="fi" style="flex:1" type="number" min="0" step="any" value="${g.cant}" placeholder="Cant." oninput="fabRecSet(${ix},'cant',this.value)">
+      <span style="font-size:12px;color:var(--t3);min-width:34px">${it?it.unidad:''}</span>
+      <button class="btn bsm bd" onclick="fabRecQuitar(${ix})">✕</button></div>`;
+  }).join('');
+  fabRecCosto();
+}
+window.fabRecAdd=function(){ _fabRec.ings.push({itemId:'',cant:''}); fabRecPintar(); };
+window.fabRecQuitar=function(ix){ _fabRec.ings.splice(ix,1); if(!_fabRec.ings.length)_fabRec.ings.push({itemId:'',cant:''}); fabRecPintar(); };
+window.fabRecSet=function(ix,k,v){ _fabRec.ings[ix][k]=k==='cant'?v:v; if(k==='itemId')fabRecPintar(); else fabRecCosto(); };
+window.fabRecCosto=function(){
+  const el=document.getElementById('fm-rec-costo'); if(!el)return;
+  const base=parseFloat(document.getElementById('fm-base').value)||0;
+  const costo=_fabRec.ings.reduce((a,g)=>a+(parseFloat(g.cant)||0)*(fabItem(g.itemId)?.costo||0),0);
+  el.innerHTML=costo>0?`Costo de la receta: <b>${fmt(Math.round(costo))}</b>${base>0?` · <b>${fmt(Math.round(costo/base))}</b> por litro`:''}`:'';
+};
+window.fabGuardarReceta=async function(){
+  const nombre=document.getElementById('fm-nom').value.trim();
+  const base=parseFloat(document.getElementById('fm-base').value);
+  const ings=_fabRec.ings.filter(g=>g.itemId&&parseFloat(g.cant)>0).map(g=>({itemId:g.itemId,cant:parseFloat(g.cant)}));
+  if(!nombre){toast('Escribe el nombre del producto',false);return;}
+  if(!(base>0)){toast('Escribe cuántos litros rinde la receta',false);return;}
+  if(!ings.length){toast('Agrega al menos un ingrediente con cantidad',false);return;}
+  if(new Set(ings.map(g=>g.itemId)).size!==ings.length){toast('Hay un ingrediente repetido',false);return;}
+  const data={nombre,base,ings};
+  try{
+    if(_fabRec.id){ await guardarDoc('fab_recetas',_fabRec.id,data); Object.assign(fabF().recetas.find(x=>x._id===_fabRec.id),data); }
+    else{ const nid=await agregarDoc('fab_recetas',data); fabF().recetas.push({_id:nid,...data}); }
+    cerrarMo('mo-fab'); renderFab(); toast('Receta guardada');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+window.fabBorrarReceta=async function(id){
+  if(fabF().tanques.some(t=>t.recetaId===id&&t.estado!=='anulado')){toast('Ya hay lotes hechos con esta receta; no se puede borrar',false);return;}
+  if(!confirm('¿Borrar esta receta?'))return;
+  await borrarDoc('fab_recetas',id); fabF().recetas=fabF().recetas.filter(x=>x._id!==id);
+  renderFab(); toast('Receta borrada');
+};
+
+// ───────── 3. TANQUES Y LOTES ─────────
+function fabHtmlTan(){
+  const f=fabF();
+  const abiertos=f.tanques.filter(t=>t.estado==='abierto');
+  const litros=abiertos.reduce((a,t)=>a+t.litros,0);
+  const filas=[...f.tanques].sort((a,b)=>(b.fecha+b.codigo).localeCompare(a.fecha+a.codigo)).map(t=>{
+    const perd=fabPerdidaLitros(t);
+    const estBadge={abierto:'background:var(--a-l);color:var(--a-d)',cerrado:'background:var(--s2);color:var(--t3)',anulado:'background:var(--danger-l);color:var(--danger)'}[t.estado]||'';
+    const puedeAnular=t.estado==='abierto'&&fabR3(t.litros)===fabR3(t.litrosInicial);
+    return `<tr style="${t.estado==='anulado'?'opacity:.5':''}"><td><b>${fabEsc(t.codigo)}</b><div style="font-size:11px;color:var(--t3)">${t.fecha}</div></td>
+      <td>${fabEsc(t.producto)}</td><td>${fabQ(t.litrosInicial,'L')}</td>
+      <td style="font-weight:600">${fabQ(t.litros,'L')}</td><td>${perd?fabQ(perd,'L'):'—'}</td>
+      <td>${fmt(Math.round(fabCostoLitro(t)))}/L</td><td><span class="badge" style="${estBadge}">${t.estado}</span></td>
+      <td style="white-space:nowrap">${t.estado==='abierto'?`<button class="btn bsm" onclick="fabModalPerd('producto','${t._id}')">📉 Pérdida</button> `:''}${puedeAnular?`<button class="btn bsm bd" onclick="fabAnularLote('${t._id}')">↩ Anular</button>`:''}</td></tr>`;
+  }).join('');
+  return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+    <div><div style="font-weight:600;font-size:14px">Tanques y lotes</div><div style="font-size:12px;color:var(--t3)">${abiertos.length} tanque(s) con producto · ${fabQ(litros,'L')} por envasar</div></div>
+    <button class="btn bp" onclick="fabModalLote()">+ Nuevo lote</button></div>
+    <div class="tw"><table><thead><tr><th>Lote</th><th>Producto</th><th>Hecho</th><th>Quedan</th><th>Perdido</th><th>Costo real</th><th>Estado</th><th></th></tr></thead>
+    <tbody>${filas||fabVacio(8,'Aún no hay lotes.')}</tbody></table></div></div>`;
+}
+window.fabModalLote=function(){
+  const f=fabF();
+  if(!f.recetas.length){toast('Primero crea una receta',false);return;}
+  fabModal(`<div class="mt2">🛢️ Nuevo lote</div>
+  <div class="fg"><label class="fl">Receta / producto *</label><select class="fi" id="fm-rec" onchange="fabLotePrev()">${f.recetas.map(r=>`<option value="${r._id}">${fabEsc(r.nombre)}</option>`).join('')}</select></div>
+  <div class="form-row mt8">
+    <div class="fg"><label class="fl">Litros a producir *</label><input class="fi" id="fm-lit" type="number" min="0" step="any" oninput="fabLotePrev()"></div>
+    <div class="fg"><label class="fl">Fecha</label><input class="fi" id="fm-fecha" type="date" value="${hoy()}"></div>
+  </div>
+  <div id="fm-prev" style="margin-top:6px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarLote()">Crear lote</button></div>`);
+  fabLotePrev();
+};
+function fabLoteCalc(){
+  const r=fabF().recetas.find(x=>x._id===document.getElementById('fm-rec').value);
+  const lit=parseFloat(document.getElementById('fm-lit').value)||0;
+  if(!r)return null;
+  const fac=lit/r.base;
+  const lineas=r.ings.map(g=>{
+    const it=fabItem(g.itemId); const need=fabR3(g.cant*fac);
+    return {itemId:g.itemId,nombre:it?.nombre||'(borrado)',unidad:it?.unidad||'',need,stock:it?.stock||0,costo:it?.costo||0,ok:!!it&&it.stock+1e-9>=need};
+  });
+  return {r,lit,lineas,costo:lineas.reduce((a,l)=>a+l.need*l.costo,0),falta:lineas.some(l=>!l.ok)};
+}
+window.fabLotePrev=function(){
+  const c=fabLoteCalc(); const el=document.getElementById('fm-prev'); if(!c||!(c.lit>0)){el.innerHTML='';return;}
+  el.innerHTML=`<div class="tw"><table style="font-size:12px"><thead><tr><th>Ingrediente</th><th>Se gasta</th><th>Hay</th></tr></thead><tbody>${c.lineas.map(l=>`<tr><td>${fabEsc(l.nombre)}</td><td>${fabQ(l.need,l.unidad)}</td><td style="${l.ok?'':'color:var(--danger);font-weight:600'}">${fabQ(l.stock,l.unidad)}${l.ok?'':' ⚠️ no alcanza'}</td></tr>`).join('')}</tbody></table></div>
+    <div style="font-size:12px;margin-top:8px">Costo del lote: <b>${fmt(Math.round(c.costo))}</b> · <b>${fmt(Math.round(c.costo/c.lit))}</b> por litro</div>
+    ${c.falta?'<div style="font-size:12px;color:var(--danger);margin-top:6px">No alcanza alguna materia prima. Agrega stock en Inventario o baja los litros.</div>':''}`;
+};
+window.fabGuardarLote=async function(){
+  const c=fabLoteCalc();
+  if(!c||!(c.lit>0)){toast('Escribe los litros a producir',false);return;}
+  if(c.falta){toast('No alcanza alguna materia prima',false);return;}
+  const f=fabF();
+  const mx=f.tanques.reduce((a,t)=>Math.max(a,parseInt(String(t.codigo).replace(/\D/g,''))||0),0);
+  const codigo='LT-'+String(mx+1).padStart(4,'0');
+  try{
+    for(const l of c.lineas) await fabSetStock(l.itemId,-l.need);
+    const data={codigo,recetaId:c.r._id,producto:c.r.nombre,litrosInicial:c.lit,litros:c.lit,costoTotal:Math.round(c.costo*100)/100,
+      fecha:document.getElementById('fm-fecha').value||hoy(),hora:fabHora(),estado:'abierto',
+      consumo:c.lineas.map(l=>({itemId:l.itemId,cant:l.need})),usuario:fabUser()};
+    const id=await agregarDoc('fab_tanques',data); f.tanques.push({_id:id,...data});
+    cerrarMo('mo-fab'); renderFab(); toast('Lote '+codigo+' creado: '+fabQ(c.lit,'L'));
+  }catch(e){toast('Error: '+e.message,false);}
+};
+window.fabAnularLote=async function(id){
+  const t=fabTanque(id);
+  if(!confirm('¿Anular el lote '+t.codigo+'? Las materias primas vuelven al inventario.'))return;
+  for(const g of (t.consumo||[])) await fabSetStock(g.itemId,g.cant);
+  t.estado='anulado'; t.litros=0;
+  await guardarDoc('fab_tanques',id,{estado:'anulado',litros:0});
+  renderFab(); toast('Lote anulado');
+};
+
+// ───────── 4. LLENADO ─────────
+function fabHtmlLlen(){
+  const f=fabF();
+  const est={pendiente:'background:var(--warn-l);color:var(--warn)',confirmado:'background:var(--a-l);color:var(--a-d)',rechazado:'background:var(--danger-l);color:var(--danger)',anulado:'background:var(--s2);color:var(--t3)'};
+  const filas=[...f.llenados].sort((a,b)=>(b.fecha+b.hora).localeCompare(a.fecha+a.hora)).slice(0,60).map(l=>`<tr>
+    <td>${l.fecha}<div style="font-size:11px;color:var(--t3)">${l.hora||''}</div></td><td>${l.tipo==='materia'?'Bodega':fabEsc(l.codigo)}</td>
+    <td>${fabEsc(l.producto)}</td><td><b>${fabLlenTxt(l)}</b></td><td>${l.tipo==='granel'?fmt(Math.round(l.costoLitro))+'/L':l.tipo==='materia'?fmt(Math.round(l.costoUnidad))+'/'+l.unidad:fmt(Math.round(l.costoTarro))}</td>
+    <td><span class="badge" style="${est[l.estado]||''}">${l.estado}</span></td>
+    <td>${l.estado==='pendiente'?`<button class="btn bsm bd" onclick="fabAnularLlen('${l._id}')">↩ Anular</button>`:''}</td></tr>`).join('');
+  return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+    <div><div style="font-weight:600;font-size:14px">Llenado y traspaso a la tienda</div><div style="font-size:12px;color:var(--t3)">Envasar descuenta litros del tanque y los envases, tapas y etiquetas. También puedes pasar litros a granel, sin envasar. El dueño confirma antes de que pase a la tienda.</div></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn bp" onclick="fabModalLlen()">+ Nuevo llenado</button><button class="btn" onclick="fabModalGranel()">🪣 Pasar a granel</button></div></div>
+    <div class="tw"><table><thead><tr><th>Fecha</th><th>Lote</th><th>Producto</th><th>Cantidad</th><th>Costo</th><th>Estado</th><th></th></tr></thead>
+    <tbody>${filas||fabVacio(7,'Aún no hay llenados.')}</tbody></table></div></div>`;
+}
+window.fabModalLlen=function(){
+  const f=fabF();
+  const tans=f.tanques.filter(t=>t.estado==='abierto'&&t.litros>0);
+  if(!tans.length){toast('No hay tanques con producto. Crea un lote primero',false);return;}
+  const env=f.items.filter(i=>i.tipo==='envase');
+  if(!env.length){toast('Agrega envases en Inventario (con su capacidad en ml)',false);return;}
+  const opt=(tipo,vacio)=>`${vacio?'<option value="">— ninguna —</option>':''}${f.items.filter(i=>i.tipo===tipo).map(i=>`<option value="${i._id}">${fabEsc(i.nombre)} (hay ${fabQ(i.stock,i.unidad)})</option>`).join('')}`;
+  fabModal(`<div class="mt2">🧴 Nuevo llenado</div>
+  <div class="fg"><label class="fl">Tanque *</label><select class="fi" id="fm-tan" onchange="fabLlenPrev()">${tans.map(t=>`<option value="${t._id}">${fabEsc(t.codigo)} · ${fabEsc(t.producto)} (quedan ${fabQ(t.litros,'L')})</option>`).join('')}</select></div>
+  <div class="fg mt8"><label class="fl">Envase *</label><select class="fi" id="fm-env" onchange="fabLlenPrev()">${opt('envase')}</select></div>
+  <div class="form-row mt8">
+    <div class="fg"><label class="fl">Tapa</label><select class="fi" id="fm-tapa" onchange="fabLlenPrev()">${opt('tapa',true)}</select></div>
+    <div class="fg"><label class="fl">Etiqueta</label><select class="fi" id="fm-etq" onchange="fabLlenPrev()">${opt('etiqueta',true)}</select></div>
+  </div>
+  <div class="fg mt8"><label class="fl">Cantidad de tarros *</label><input class="fi" id="fm-tarros" type="number" min="1" step="1" oninput="fabLlenPrev()"></div>
+  <div id="fm-prev" style="margin-top:10px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarLlen()">Registrar llenado</button></div>`);
+  fabLlenPrev();
+};
+function fabLlenCalc(){
+  const t=fabTanque(document.getElementById('fm-tan').value);
+  const e=fabItem(document.getElementById('fm-env').value);
+  const tapa=fabItem(document.getElementById('fm-tapa').value);
+  const etq=fabItem(document.getElementById('fm-etq').value);
+  const n=parseInt(document.getElementById('fm-tarros').value)||0;
+  if(!t||!e)return null;
+  const litros=fabR3(n*e.capMl/1000);
+  const costoLitro=fabCostoLitro(t);
+  const costoTarro=costoLitro*e.capMl/1000+e.costo+(tapa?.costo||0)+(etq?.costo||0);
+  const errores=[];
+  if(litros>t.litros+1e-9) errores.push('El tanque solo tiene '+fabQ(t.litros,'L'));
+  [[e,'envases'],[tapa,'tapas'],[etq,'etiquetas']].forEach(([it,n2])=>{ if(it&&n>it.stock+1e-9) errores.push('No alcanzan las '+n2+' (hay '+fabQ(it.stock,'')+')'); });
+  return {t,e,tapa,etq,n,litros,costoLitro,costoTarro,errores};
+}
+window.fabLlenPrev=function(){
+  const c=fabLlenCalc(); const el=document.getElementById('fm-prev'); if(!c||!(c.n>0)){el.innerHTML='';return;}
+  el.innerHTML=`<div style="font-size:12px;line-height:1.7">Se descuentan <b>${fabQ(c.litros,'L')}</b> del tanque, ${c.n} envase(s)${c.tapa?', '+c.n+' tapa(s)':''}${c.etq?', '+c.n+' etiqueta(s)':''}.<br>Costo por tarro: <b>${fmt(Math.round(c.costoTarro))}</b> (producto + envase + tapa + etiqueta)</div>
+    ${c.errores.map(x=>`<div style="font-size:12px;color:var(--danger);margin-top:4px">⚠️ ${x}</div>`).join('')}`;
+};
+window.fabGuardarLlen=async function(){
+  const c=fabLlenCalc();
+  if(!c||!(c.n>0)){toast('Escribe la cantidad de tarros',false);return;}
+  if(c.errores.length){toast(c.errores[0],false);return;}
+  try{
+    c.t.litros=fabR3(c.t.litros-c.litros);
+    const cerrar=c.t.litros<=0.0005; if(cerrar){c.t.litros=0;c.t.estado='cerrado';}
+    await guardarDoc('fab_tanques',c.t._id,{litros:c.t.litros,estado:c.t.estado});
+    const consumo=[{itemId:c.e._id,cant:c.n}]; if(c.tapa)consumo.push({itemId:c.tapa._id,cant:c.n}); if(c.etq)consumo.push({itemId:c.etq._id,cant:c.n});
+    for(const g of consumo) await fabSetStock(g.itemId,-g.cant);
+    const data={fecha:hoy(),hora:fabHora(),tanqueId:c.t._id,codigo:c.t.codigo,recetaId:c.t.recetaId,producto:c.t.producto,
+      envaseId:c.e._id,envaseNombre:c.e.nombre,capMl:c.e.capMl,tarros:c.n,litros:c.litros,
+      costoLitro:Math.round(c.costoLitro*100)/100,costoTarro:Math.round(c.costoTarro*100)/100,consumo,estado:'pendiente',usuario:fabUser()};
+    const id=await agregarDoc('fab_llenados',data); fabF().llenados.push({_id:id,...data});
+    cerrarMo('mo-fab'); renderFab(); toast('Llenado registrado: '+c.n+' tarros (pendiente de confirmar)');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+async function fabRevertirLlenado(id,estadoFinal){
+  const l=fabF().llenados.find(x=>x._id===id); const t=fabTanque(l.tanqueId);
+  if(t){ t.litros=fabR3(t.litros+l.litros); if(t.estado==='cerrado'&&t.litros>0)t.estado='abierto';
+    await guardarDoc('fab_tanques',t._id,{litros:t.litros,estado:t.estado}); }
+  for(const g of (l.consumo||[])) await fabSetStock(g.itemId,g.cant);
+  l.estado=estadoFinal; await guardarDoc('fab_llenados',id,{estado:estadoFinal});
+}
+window.fabAnularLlen=async function(id){
+  if(!confirm('¿Anular este llenado? Todo vuelve al tanque y al inventario.'))return;
+  await fabRevertirLlenado(id,'anulado'); renderFab(); toast('Llenado anulado');
+};
+
+// ── Traspaso a granel (sin envasar) ──
+window.fabModalGranel=function(){
+  const tans=fabF().tanques.filter(t=>t.estado==='abierto'&&t.litros>0);
+  if(!tans.length){toast('No hay tanques con producto. Crea un lote primero',false);return;}
+  fabModal(`<div class="mt2">🪣 Pasar a granel (sin envasar)</div>
+  <div class="fg"><label class="fl">Tanque *</label><select class="fi" id="fm-tan" onchange="fabGranelPrev()">${tans.map(t=>`<option value="${t._id}">${fabEsc(t.codigo)} · ${fabEsc(t.producto)} (quedan ${fabQ(t.litros,'L')})</option>`).join('')}</select></div>
+  <div class="fg mt8"><label class="fl">Litros que pasan a la tienda *</label><input class="fi" id="fm-lit" type="number" min="0" step="any" oninput="fabGranelPrev()"></div>
+  <div id="fm-prev" style="margin-top:10px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarGranel()">Registrar traspaso</button></div>`);
+  fabGranelPrev();
+};
+function fabGranelCalc(){
+  const t=fabTanque(document.getElementById('fm-tan').value);
+  const lit=fabR3(parseFloat(document.getElementById('fm-lit').value)||0);
+  if(!t)return null;
+  return {t,lit,costoLitro:fabCostoLitro(t),error:lit>t.litros+1e-9?'El tanque solo tiene '+fabQ(t.litros,'L'):''};
+}
+window.fabGranelPrev=function(){
+  const c=fabGranelCalc(); const el=document.getElementById('fm-prev'); if(!c||!(c.lit>0)){el.innerHTML='';return;}
+  el.innerHTML=`<div style="font-size:12px;line-height:1.7">Se descuentan <b>${fabQ(c.lit,'L')}</b> del tanque. Costo por litro: <b>${fmt(Math.round(c.costoLitro))}</b> · Total ${fmt(Math.round(c.costoLitro*c.lit))}</div>${c.error?`<div style="font-size:12px;color:var(--danger);margin-top:4px">⚠️ ${c.error}</div>`:''}`;
+};
+window.fabGuardarGranel=async function(){
+  const c=fabGranelCalc();
+  if(!c||!(c.lit>0)){toast('Escribe los litros',false);return;}
+  if(c.error){toast(c.error,false);return;}
+  try{
+    c.t.litros=fabR3(c.t.litros-c.lit);
+    if(c.t.litros<=0.0005){c.t.litros=0;c.t.estado='cerrado';}
+    await guardarDoc('fab_tanques',c.t._id,{litros:c.t.litros,estado:c.t.estado});
+    const data={fecha:hoy(),hora:fabHora(),tipo:'granel',tanqueId:c.t._id,codigo:c.t.codigo,recetaId:c.t.recetaId,producto:c.t.producto,
+      litros:c.lit,costoLitro:Math.round(c.costoLitro*100)/100,consumo:[],estado:'pendiente',usuario:fabUser()};
+    const id=await agregarDoc('fab_llenados',data); fabF().llenados.push({_id:id,...data});
+    cerrarMo('mo-fab'); renderFab(); toast('Traspaso registrado: '+fabQ(c.lit,'L')+' a granel (pendiente de confirmar)');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+
+// ── Pasar materia prima de la bodega a la tienda ──
+window.fabModalTraspaso=function(id){
+  const i=fabItem(id);
+  fabModal(`<div class="mt2">➡️ Pasar a la tienda: ${fabEsc(i.nombre)}</div>
+  <div style="font-size:12px;color:var(--t3);margin-bottom:8px">En bodega: ${fabQ(i.stock,i.unidad)} · Costo: ${fmt(i.costo)}/${i.unidad}</div>
+  <div class="fg"><label class="fl">Cantidad que pasa a la tienda (${i.unidad}) *</label><input class="fi" id="fm-cant" type="number" min="0" step="any" oninput="fabTraspasoPrev('${id}')"></div>
+  <div id="fm-prev" style="font-size:12px;margin-top:8px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarTraspaso('${id}')">Registrar traspaso</button></div>`);
+};
+window.fabTraspasoPrev=function(id){
+  const i=fabItem(id); const c=parseFloat(document.getElementById('fm-cant').value)||0; const el=document.getElementById('fm-prev');
+  el.innerHTML=c>0?(c>i.stock+1e-9?`<span style="color:var(--danger)">⚠️ En bodega solo hay ${fabQ(i.stock,i.unidad)}</span>`:`Quedan en bodega: <b>${fabQ(i.stock-c,i.unidad)}</b> · Valor que pasa: ${fmt(Math.round(c*i.costo))}`):'';
+};
+window.fabGuardarTraspaso=async function(id){
+  const i=fabItem(id); const c=fabR3(parseFloat(document.getElementById('fm-cant').value)||0);
+  if(!(c>0)){toast('Escribe la cantidad',false);return;}
+  if(c>i.stock+1e-9){toast('En bodega solo hay '+fabQ(i.stock,i.unidad),false);return;}
+  try{
+    await fabSetStock(id,-c);
+    const data={fecha:hoy(),hora:fabHora(),tipo:'materia',codigo:'Bodega',itemId:id,producto:i.nombre,cantidad:c,unidad:i.unidad,
+      costoUnidad:i.costo,consumo:[{itemId:id,cant:c}],estado:'pendiente',usuario:fabUser()};
+    const nid=await agregarDoc('fab_llenados',data); fabF().llenados.push({_id:nid,...data});
+    cerrarMo('mo-fab'); renderFab(); toast('Traspaso registrado: '+fabQ(c,i.unidad)+' (pendiente de confirmar)');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+
+// ── Receta como kit vendible en la tienda ──
+function fabKitStock(kit){
+  let m=Infinity;
+  for(const c of kit){ const p=S.productos.find(x=>x._id===c.prodId); if(!p||!(c.cant>0)){m=0;break;} m=Math.min(m,Math.floor(p.stock/c.cant+1e-9)); }
+  return m===Infinity?0:m;
+}
+window.fabKitStock=fabKitStock;
+window.recalcKits=async function(){
+  for(const p of S.productos){ if(!p.kit) continue; const ns=fabKitStock(p.kit); if(ns!==p.stock){ p.stock=ns; await guardarDoc('productos',p._id,{stock:ns}); } }
+};
+window.fabModalKit=function(rid){
+  const r=fabF().recetas.find(x=>x._id===rid); if(!r) return;
+  const prods=it=>S.productos.filter(p=>!p.kit&&(it.unidad==='unidad'?p.tipo!=='granel':(p.tipo==='granel'&&fabFactor(it.unidad,p.unidad)>0)));
+  const filas=r.ings.map((g,n)=>{ const it=fabItem(g.itemId); if(!it) return '';
+    return `<div class="fg"><label class="fl" id="kl-${n}">${fabEsc(it.nombre)}</label>
+    <select class="fi" id="kd-${n}" onchange="fabKitCalc('${rid}')"><option value="">— Producto de la tienda —</option>${prods(it).map(p=>`<option value="${p._id}" ${it.destinoTienda===p._id?'selected':''}>${fabEsc(p.nombre)} (stock ${p.stock} ${p.tipo==='granel'?p.unidad:''})</option>`).join('')}</select></div>`;}).join('');
+  fabModal(`<div class="mt2">🛒 Vender receta: ${fabEsc(r.nombre)}</div>
+  <div style="font-size:12px;color:var(--t3);margin-bottom:8px">Se vende como un solo producto con precio fijo. Al venderlo, la tienda descuenta cada materia prima. Si necesitan más, venden dos recetas.</div>
+  <div class="form-row"><div class="fg"><label class="fl">Tamaño de la receta</label><select class="fi" id="kt-l" onchange="fabKitCalc('${rid}')"><option value="100">100 L</option><option value="200">200 L</option></select></div>
+  <div class="fg"><label class="fl">Precio de la receta completa ($) *</label><input class="fi" id="kt-pv" type="number" min="0"></div></div>
+  <div style="font-size:12px;font-weight:600;margin:6px 0">¿De qué producto de la tienda sale cada materia prima?</div>${filas}
+  <div id="kt-prev" style="font-size:12px;margin-top:6px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarKit('${rid}')">Poner a la venta</button></div>`);
+  fabKitCalc(rid);
+};
+function fabKitComps(rid){
+  const r=fabF().recetas.find(x=>x._id===rid); const L=parseFloat(document.getElementById('kt-l').value)||100; const f=L/r.base; const out=[]; let ok=true;
+  r.ings.forEach((g,n)=>{ const it=fabItem(g.itemId); const pid=document.getElementById('kd-'+n)?.value; const p=S.productos.find(x=>x._id===pid);
+    if(!it||!p){ok=false;return;} const need=g.cant*f; const k=p.tipo==='granel'?fabFactor(it.unidad,p.unidad):1;
+    out.push({prodId:pid,cant:fabR3(need*k),itemId:g.itemId}); });
+  return {L,comps:out,ok};
+}
+window.fabKitCalc=function(rid){
+  const {comps,ok}=fabKitComps(rid); const el=document.getElementById('kt-prev'); if(!el) return;
+  if(!ok){el.innerHTML='<span style="color:var(--danger)">Escoge el producto de la tienda para cada materia prima.</span>';return;}
+  const costo=comps.reduce((a,c)=>a+c.cant*(S.productos.find(x=>x._id===c.prodId).compra||0),0);
+  el.innerHTML=`Cuesta en la tienda: <b>${fmt(Math.round(costo))}</b> · Alcanza para <b>${fabKitStock(comps)}</b> receta(s) con el stock actual.`;
+};
+window.fabGuardarKit=async function(rid){
+  const r=fabF().recetas.find(x=>x._id===rid); const {L,comps,ok}=fabKitComps(rid); const pv=parseFloat(document.getElementById('kt-pv').value)||0;
+  if(!ok){toast('Escoge el producto de la tienda para cada materia prima',false);return;}
+  if(!(pv>0)){toast('Escribe el precio de la receta',false);return;}
+  try{
+    const nombre='Receta '+r.nombre+' '+L+' L';
+    const compra=Math.round(comps.reduce((a,c)=>a+c.cant*(S.productos.find(x=>x._id===c.prodId).compra||0),0));
+    const kit=comps.map(c=>({prodId:c.prodId,cant:c.cant}));
+    const data={nombre,categoria:'Recetas',tipo:'unidad',barcode:'',compra,venta:pv,min:0,precioMayor:0,cantMinMayor:0,stock:fabKitStock(kit),kit,kitReceta:rid};
+    const ex=S.productos.find(p=>p.kit&&p.nombre===nombre);
+    if(ex){ Object.assign(ex,data); await guardarDoc('productos',ex._id,data); }
+    else { const id=await agregarDoc('productos',data); if(!S.productos.some(x=>x._id===id)) S.productos.push({_id:id,...data}); }
+    for(const c of comps){ const it=fabItem(c.itemId); if(it&&it.destinoTienda!==c.prodId){ it.destinoTienda=c.prodId; await guardarDoc('fab_items',it._id,{destinoTienda:c.prodId}); } }
+    cerrarMo('mo-fab'); renderFab(); toast('✅ "'+nombre+'" ya está a la venta en la tienda');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+
+// ───────── 5. PÉRDIDAS ─────────
+const FAB_MOTIVOS=['Se regó / derrame','Quedó pegado en el tanque','Dañado o vencido','Error de preparación','Otro'];
+function fabHtmlPerd(){
+  const f=fabF();
+  const mes=hoy().slice(0,7);
+  const totMes=f.perdidas.filter(p=>(p.fecha||'').startsWith(mes)).reduce((a,p)=>a+(p.valor||0),0);
+  const filas=[...f.perdidas].sort((a,b)=>(b.fecha+(b.hora||'')).localeCompare(a.fecha+(a.hora||''))).slice(0,60).map(p=>`<tr>
+    <td>${p.fecha}<div style="font-size:11px;color:var(--t3)">${p.hora||''}</div></td>
+    <td>${p.tipo==='producto'?'🛢️ Producto ('+fabEsc(p.codigo)+')':'📦 '+FAB_TIPOS[p.tipoItem||'materia']}</td><td>${fabEsc(p.nombre)}</td>
+    <td style="font-weight:600">${fabQ(p.cantidad,p.unidad)}</td><td>${fabEsc(p.motivo)}</td><td>${fmt(Math.round(p.valor||0))}</td>
+    <td><button class="btn bsm bd" onclick="fabBorrarPerd('${p._id}')">🗑</button></td></tr>`).join('');
+  return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+    <div><div style="font-weight:600;font-size:14px">Pérdidas</div><div style="font-size:12px;color:var(--t3)">Este mes: ${fmt(Math.round(totMes))}. La pérdida de producto solo descuenta litros del tanque (la materia prima ya se gastó en el lote).</div></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn bp" onclick="fabModalPerd('producto')">📉 Producto en tanque</button><button class="btn" onclick="fabModalPerd('materia')">📦 Materia prima / insumo</button></div></div>
+    <div class="tw"><table><thead><tr><th>Fecha</th><th>Qué</th><th>Detalle</th><th>Cantidad</th><th>Motivo</th><th>Valor</th><th></th></tr></thead>
+    <tbody>${filas||fabVacio(7,'Sin pérdidas registradas.')}</tbody></table></div></div>`;
+}
+window.fabModalPerd=function(tipo,tanqueId){
+  const f=fabF();
+  let sel='';
+  if(tipo==='producto'){
+    const tans=f.tanques.filter(t=>t.estado==='abierto'&&t.litros>0);
+    if(!tans.length){toast('No hay tanques con producto',false);return;}
+    sel=`<div class="fg"><label class="fl">Tanque *</label><select class="fi" id="fm-obj" onchange="fabPerdPrev()">${tans.map(t=>`<option value="${t._id}" ${t._id===tanqueId?'selected':''}>${fabEsc(t.codigo)} · ${fabEsc(t.producto)} (quedan ${fabQ(t.litros,'L')})</option>`).join('')}</select></div>`;
+  }else{
+    if(!f.items.length){toast('No hay ítems en el inventario',false);return;}
+    sel=`<div class="fg"><label class="fl">Ítem *</label><select class="fi" id="fm-obj" onchange="fabPerdPrev()">${f.items.map(i=>`<option value="${i._id}">${fabEsc(i.nombre)} (hay ${fabQ(i.stock,i.unidad)})</option>`).join('')}</select></div>`;
+  }
+  fabModal(`<div class="mt2">${tipo==='producto'?'📉 Pérdida de producto en tanque':'📦 Pérdida de materia prima / insumo'}</div>
+  <input type="hidden" id="fm-ptipo" value="${tipo}">${sel}
+  <div class="fg mt8"><label class="fl" id="fm-cant-l">Cantidad perdida *</label><input class="fi" id="fm-cant" type="number" min="0" step="any" oninput="fabPerdPrev()"></div>
+  <div class="fg mt8"><label class="fl">Motivo</label><select class="fi" id="fm-mot">${FAB_MOTIVOS.map(m=>`<option>${m}</option>`).join('')}</select></div>
+  <div id="fm-prev" style="font-size:12px;margin-top:8px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarPerd()">Registrar pérdida</button></div>`);
+  fabPerdPrev();
+};
+function fabPerdCalc(){
+  const tipo=document.getElementById('fm-ptipo').value;
+  const id=document.getElementById('fm-obj').value;
+  const c=parseFloat(document.getElementById('fm-cant').value)||0;
+  if(tipo==='producto'){ const t=fabTanque(id); return {tipo,obj:t,c,unidad:'L',valor:c*fabCostoLitro(t),max:t.litros}; }
+  const it=fabItem(id); return {tipo,obj:it,c,unidad:it.unidad,valor:c*it.costo,max:it.stock};
+}
+window.fabPerdPrev=function(){
+  const p=fabPerdCalc(); document.getElementById('fm-cant-l').textContent='Cantidad perdida ('+p.unidad+') *';
+  document.getElementById('fm-prev').innerHTML=p.c>0?(p.c>p.max+1e-9?`<span style="color:var(--danger)">⚠️ Solo hay ${fabQ(p.max,p.unidad)}</span>`:`Valor de la pérdida: <b>${fmt(Math.round(p.valor))}</b>`):'';
+};
+window.fabGuardarPerd=async function(){
+  const p=fabPerdCalc();
+  if(!(p.c>0)){toast('Escribe la cantidad perdida',false);return;}
+  if(p.c>p.max+1e-9){toast('Solo hay '+fabQ(p.max,p.unidad),false);return;}
+  try{
+    const data={fecha:hoy(),hora:fabHora(),tipo:p.tipo,cantidad:p.c,unidad:p.unidad,motivo:document.getElementById('fm-mot').value,valor:Math.round(p.valor*100)/100,usuario:fabUser()};
+    if(p.tipo==='producto'){
+      const t=p.obj; t.litros=fabR3(t.litros-p.c); if(t.litros<=0.0005){t.litros=0;t.estado='cerrado';}
+      await guardarDoc('fab_tanques',t._id,{litros:t.litros,estado:t.estado});
+      Object.assign(data,{tanqueId:t._id,codigo:t.codigo,nombre:t.producto});
+    }else{
+      await fabSetStock(p.obj._id,-p.c);
+      Object.assign(data,{itemId:p.obj._id,nombre:p.obj.nombre,tipoItem:p.obj.tipo});
+    }
+    const id=await agregarDoc('fab_perdidas',data); fabF().perdidas.push({_id:id,...data});
+    cerrarMo('mo-fab'); renderFab(); toast('Pérdida registrada');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+window.fabBorrarPerd=async function(id){
+  const p=fabF().perdidas.find(x=>x._id===id);
+  if(!confirm('¿Borrar esta pérdida? Lo descontado vuelve al tanque o al inventario.'))return;
+  if(p.tipo==='producto'){ const t=fabTanque(p.tanqueId); if(t&&t.estado!=='anulado'){ t.litros=fabR3(t.litros+p.cantidad); if(t.estado==='cerrado'&&t.litros>0)t.estado='abierto'; await guardarDoc('fab_tanques',t._id,{litros:t.litros,estado:t.estado}); } }
+  else await fabSetStock(p.itemId,p.cantidad);
+  await borrarDoc('fab_perdidas',id); fabF().perdidas=fabF().perdidas.filter(x=>x._id!==id);
+  renderFab(); toast('Pérdida borrada');
+};
+
+// ───────── 6. POR CONFIRMAR (solo dueño) ─────────
+function fabHtmlConf(){
+  if(!esDuenoFab()) return '';
+  const f=fabF();
+  const pend=f.llenados.filter(l=>l.estado==='pendiente');
+  const hist=[...f.llenados].filter(l=>l.estado==='confirmado'||l.estado==='rechazado').sort((a,b)=>(b.fecha+(b.hora||'')).localeCompare(a.fecha+(a.hora||''))).slice(0,10);
+  const cards=pend.map(l=>`<div class="card" style="margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+    <div><div style="font-weight:600;font-size:14px">${fabEsc(l.producto)} · ${fabLlenTxt(l)}</div>
+    <div style="font-size:12px;color:var(--t3)">${l.tipo==='materia'?'Desde la bodega':'Lote '+fabEsc(l.codigo)} · ${l.fecha} ${l.hora||''} · por ${fabEsc(l.usuario)}</div>
+    <div style="font-size:12px;color:var(--t2)">${l.tipo==='materia'?`Costo por ${l.unidad}: <b>${fmt(Math.round(l.costoUnidad))}</b> · Total ${fmt(Math.round(l.costoUnidad*l.cantidad))}`:l.tipo==='granel'?`Costo por litro: <b>${fmt(Math.round(l.costoLitro))}</b> · Total ${fmt(Math.round(l.costoLitro*l.litros))}`:`Costo por tarro: <b>${fmt(Math.round(l.costoTarro))}</b> · Total ${fmt(Math.round(l.costoTarro*l.tarros))}`}</div></div>
+    <div style="white-space:nowrap"><button class="btn bp" onclick="fabModalConfirmar('${l._id}')">✓ Confirmar</button> <button class="btn bd" onclick="fabRechazar('${l._id}')">✕ Rechazar</button></div></div>`).join('');
+  return `<div style="font-size:12px;color:var(--t3);margin-bottom:10px">Al confirmar, los tarros se suman al inventario de la tienda. Si rechazas, todo vuelve al tanque y a la bodega.</div>
+    ${cards||'<div class="card" style="text-align:center;color:var(--t3)">No hay llenados pendientes. 🎉</div>'}
+    ${hist.length?`<div style="font-weight:600;font-size:13px;margin:16px 0 8px">Últimos movimientos</div><div class="card"><div class="tw"><table style="font-size:12px"><tbody>${hist.map(l=>`<tr><td>${l.fecha}</td><td>${fabEsc(l.producto)}</td><td>${fabLlenTxt(l)}</td><td>${l.estado==='confirmado'?'✅ Confirmado':'✕ Rechazado'}</td></tr>`).join('')}</tbody></table></div></div>`:''}`;
+}
+window.fabModalConfirmar=function(id){
+  const l=fabF().llenados.find(x=>x._id===id);
+  const r=fabF().recetas.find(x=>x._id===l.recetaId);
+  const gr=l.tipo==='granel', mt=l.tipo==='materia';
+  const dest=mt?(fabItem(l.itemId)?.destinoTienda||''):(r?.destinos?.[gr?'granel':l.envaseId]||'');
+  const prods=S.productos.filter(p=>mt?(l.unidad==='unidad'?p.tipo!=='granel':(p.tipo==='granel'&&fabFactor(l.unidad,p.unidad)>0)):gr?(p.tipo==='granel'&&(p.unidad==='L'||p.unidad==='ml')):p.tipo!=='granel');
+  fabModal(`<div class="mt2">✅ Confirmar ${mt?'materia prima para la tienda':gr?'traspaso a granel':'llenado'}</div>
+  <div style="font-size:13px;margin-bottom:8px"><b>${fabEsc(l.producto)}</b> · ${fabLlenTxt(l)}<br><span style="color:var(--t3);font-size:12px">${mt?'Costo por '+l.unidad+': '+fmt(Math.round(l.costoUnidad)):gr?'Costo por litro: '+fmt(Math.round(l.costoLitro)):'Costo por tarro: '+fmt(Math.round(l.costoTarro))}</span></div>
+  <div class="fg"><label class="fl">Pasar al inventario de la tienda como</label><select class="fi" id="fm-dest" onchange="fabDestCambio()"><option value="__nuevo">➕ Producto nuevo</option>${prods.map(p=>`<option value="${p._id}" ${p._id===dest?'selected':''}>${fabEsc(p.nombre)} (stock ${p.stock})</option>`).join('')}</select></div>
+  <div id="fm-nuevo-w"><div class="fg mt8"><label class="fl">Nombre del producto</label><input class="fi" id="fm-pn" value="${fabEsc(mt?l.producto:gr?l.producto+' (granel)':l.producto+' '+fabCapTxt(l.capMl))}"></div>
+  <div class="fg mt8"><label class="fl">${mt&&l.unidad!=='unidad'?'Precio de venta por '+l.unidad+' ($) *':gr?'Precio de venta por litro ($) *':'Precio de venta ($) *'}</label><input class="fi" id="fm-pv" type="number" min="0"></div></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-fab')">Cancelar</button><button class="btn bp" onclick="fabGuardarConfirm('${id}')">Confirmar y pasar a la tienda</button></div>`);
+  fabDestCambio();
+};
+window.fabDestCambio=function(){ document.getElementById('fm-nuevo-w').style.display=document.getElementById('fm-dest').value==='__nuevo'?'block':'none'; };
+window.fabGuardarConfirm=async function(id){
+  const l=fabF().llenados.find(x=>x._id===id);
+  const dest=document.getElementById('fm-dest').value;
+  try{
+    let prodId=dest;
+    if(dest==='__nuevo'){
+      const nombre=document.getElementById('fm-pn').value.trim();
+      const venta=parseFloat(document.getElementById('fm-pv').value);
+      if(!nombre){toast('Escribe el nombre del producto',false);return;}
+      if(!(venta>0)){toast('Escribe el precio de venta',false);return;}
+      const data=l.tipo==='materia'
+        ? (l.unidad==='unidad'
+            ? {nombre,categoria:'Materia prima',tipo:'unidad',barcode:'',compra:l.costoUnidad,venta,min:5,precioMayor:0,cantMinMayor:0,stock:l.cantidad}
+            : {nombre,categoria:'Materia prima',tipo:'granel',unidad:l.unidad,precioUnidad:venta,barcode:'',compra:l.costoUnidad,venta:0,min:5,precioMayor:0,cantMinMayor:0,cantMayorGranel:0,precioUnidadMayor:0,stock:l.cantidad})
+        : l.tipo==='granel'
+        ? {nombre,categoria:'Fábrica',tipo:'granel',unidad:'L',precioUnidad:venta,barcode:'',compra:l.costoLitro,venta:0,min:5,precioMayor:0,cantMinMayor:0,cantMayorGranel:0,precioUnidadMayor:0,stock:l.litros}
+        : {nombre,categoria:'Fábrica',tipo:'unidad',barcode:'',compra:l.costoTarro,venta,min:5,precioMayor:0,cantMinMayor:0,stock:l.tarros};
+      prodId=await agregarDoc('productos',data); if(!S.productos.some(x=>x._id===prodId)) S.productos.push({_id:prodId,...data});
+    }else{
+      const p=S.productos.find(x=>x._id===dest);
+      // cantidad que entra y costo por unidad del producto de la tienda (granel: por L o por ml)
+      let cant=l.tarros, costoU=l.costoTarro;
+      if(l.tipo==='granel'){ const k=p.unidad==='ml'?1000:1; cant=l.litros*k; costoU=l.costoLitro/k; }
+      else if(l.tipo==='materia'){ const k=p.tipo==='granel'?(fabFactor(l.unidad,p.unidad)||1):1; cant=l.cantidad*k; costoU=l.costoUnidad/k; }
+      const stock=fabR3((p.stock||0)+cant);
+      const compra=Math.round((((p.stock||0)*(p.compra||0))+(cant*costoU))/stock*100)/100;
+      await guardarDoc('productos',dest,{stock,compra}); p.stock=stock; p.compra=compra;
+    }
+    l.estado='confirmado'; l.prodTiendaId=prodId;
+    await guardarDoc('fab_llenados',id,{estado:'confirmado',prodTiendaId:prodId,confirmadoPor:fabUser(),fechaConfirmado:hoy()});
+    const r=fabF().recetas.find(x=>x._id===l.recetaId);
+    if(r){ r.destinos={...(r.destinos||{}),[l.tipo==='granel'?'granel':l.envaseId]:prodId}; await guardarDoc('fab_recetas',r._id,{destinos:r.destinos}); }
+    if(l.tipo==='materia'){ const it=fabItem(l.itemId); if(it){ it.destinoTienda=prodId; await guardarDoc('fab_items',it._id,{destinoTienda:prodId}); } }
+    await window.recalcKits(); cerrarMo('mo-fab'); renderFab(); toast('✅ '+fabLlenTxt(l)+' pasaron al inventario de la tienda');
+  }catch(e){toast('Error: '+e.message,false);}
+};
+window.fabRechazar=async function(id){
+  if(!confirm('¿Rechazar este llenado? Todo vuelve al tanque y a la bodega.'))return;
+  await fabRevertirLlenado(id,'rechazado'); renderFab(); toast('Llenado rechazado');
+};
+
+// ───────── Empleados de fábrica (Mi negocio) ─────────
+window.renderFabricantesCfg=function(){
+  const el=document.getElementById('fabricantes-lista'); if(!el)return;
+  const l=S.config.fabricantes||[];
+  el.innerHTML=l.length?l.map(v=>`<div style="display:flex;justify-content:space-between;align-items:center;padding:7px 0;border-bottom:1px solid var(--border);font-size:13px"><span>🧪 ${fabEsc(v)}</span><button class="btn bsm bd" onclick="eliminarFabricante('${fabEsc(v)}')">Quitar</button></div>`).join(''):'<div style="font-size:12px;color:var(--t3);padding:6px 0">Sin empleados de fábrica</div>';
+};
+window.agregarFabricante=async function(){
+  const email=document.getElementById('nuevo-fabricante').value.trim().toLowerCase();
+  if(!email||!email.includes('@')){toast('Ingresa un correo válido',false);return;}
+  if(!S.config.fabricantes)S.config.fabricantes=[];
+  if((S.config.vendedores||[]).includes(email)){toast('Ese correo ya es vendedor',false);return;}
+  if(S.config.fabricantes.includes(email)){toast('Ese empleado ya está registrado',false);return;}
+  S.config.fabricantes.push(email);
+  await setDoc(cfgDoc(),{fabricantes:S.config.fabricantes},{merge:true});
+  document.getElementById('nuevo-fabricante').value=''; renderFabricantesCfg(); toast('Empleado de fábrica agregado');
+};
+window.eliminarFabricante=async function(email){
+  S.config.fabricantes=(S.config.fabricantes||[]).filter(v=>v!==email);
+  await setDoc(cfgDoc(),{fabricantes:S.config.fabricantes},{merge:true});
+  renderFabricantesCfg(); toast('Empleado quitado');
+};
+
 </script>
 <script>
 // Bridge: expose module functions to inline event handlers
@@ -3548,6 +4249,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
       <div class="nav-item" id="nav-reporte" data-page="reporte" onclick="goTo('reporte')"><span>📈</span> Reportes</div>
       <div class="nav-item" id="nav-gastos" data-page="gastos" onclick="goTo('gastos')"><span>💸</span> Gastos</div>
       <div class="nav-item" id="nav-proveedores" data-page="proveedores" onclick="goTo('proveedores')"><span>🏭</span> Proveedores</div>
+      <div class="nav-item" id="nav-fabrica" data-page="fabrica" onclick="goTo('fabrica')"><span>🧪</span> Fábrica <span class="nav-badge" id="badge-fab" style="display:none">0</span></div>
       <div class="nav-item" id="nav-cotizacion" data-page="cotizacion" onclick="goTo('cotizacion')"><span>📄</span> Cotizaciones</div>
       <div class="nav-item" id="nav-config" data-page="config" onclick="goTo('config')"><span>⚙️</span> Mi negocio</div>
     </nav>
@@ -3697,6 +4399,12 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
     </div>
 
     <!-- PROVEEDORES -->
+    <div class="page" id="page-fabrica">
+      <div class="ph"><div><div class="pt">Fábrica y Bodega</div><div class="ps">Materias primas, recetas, lotes, tanques y llenado</div></div></div>
+      <div id="fab-tabs" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px"></div>
+      <div id="fab-body"></div>
+    </div>
+
     <div class="page" id="page-proveedores">
       <div class="ph">
         <div><div class="pt">Proveedores</div><div class="ps">Empresas a las que le compra</div></div>
@@ -3724,6 +4432,16 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
           <div style="display:flex;gap:8px">
             <input class="fi" id="nuevo-vendedor" placeholder="correo@ejemplo.com" style="flex:1">
             <button class="btn bp" onclick="agregarVendedor()">+ Agregar</button>
+          </div>
+          <div style="font-size:11px;color:var(--t3);margin-top:6px">El correo debe estar registrado en Firebase Authentication</div>
+        </div>
+        <div class="card">
+          <div style="font-weight:600;font-size:14px;margin-bottom:10px">🧪 Empleados de fábrica</div>
+          <div style="font-size:12px;color:var(--t2);margin-bottom:12px">Solo verán el módulo Fábrica (no ven ventas, caja ni ganancias).</div>
+          <div id="fabricantes-lista" style="margin-bottom:12px"></div>
+          <div style="display:flex;gap:8px">
+            <input class="fi" id="nuevo-fabricante" placeholder="correo@ejemplo.com" style="flex:1">
+            <button class="btn bp" onclick="agregarFabricante()">+ Agregar</button>
           </div>
           <div style="font-size:11px;color:var(--t3);margin-top:6px">El correo debe estar registrado en Firebase Authentication</div>
         </div>
@@ -4032,6 +4750,8 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
     <button class="btn bp" onclick="confirmarPagoProveedor()">Confirmar pago</button>
   </div>
 </div></div>
+
+<div class="mo" id="mo-fab"><div class="md" id="mo-fab-body" style="width:480px"></div></div>
 
 <!-- MODAL CIERRE CAJA MENOR -->
 <div class="mo" id="mo-cierre-menor"><div class="md" style="width:440px">
