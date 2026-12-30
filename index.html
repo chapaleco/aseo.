@@ -230,18 +230,60 @@ let S = {
 // ══════════════════════════════════════════
 //  CARGA Y SINCRONIZACIÓN
 // ══════════════════════════════════════════
+// Pedidos: solo se leen los de los últimos DIAS_PEDIDOS días, los que siguen abiertos
+// (pendientes o en entrega) y los que quedaron fiados. Así no se leen todos los de siempre.
+const DIAS_PEDIDOS = 60;
+function escucharPedidos(trasCambio){
+  S.pedidos=[];
+  const desde=_fechaHace(DIAS_PEDIDOS);
+  const consultas=[
+    query(negRef('pedidos'),where('fecha','>=',desde)),
+    query(negRef('pedidos'),where('estado','in',['pendiente','en_entrega'])),
+    query(negRef('pedidos'),where('pago','==','fiado'))
+  ];
+  const upsert=(id,data)=>{
+    const arr=S.pedidos; const i=arr.findIndex(x=>x._id===id);
+    if(i>=0){ const o=arr[i]; for(const k of Object.keys(o)) if(k!=='_id'&&!(k in data)) delete o[k]; Object.assign(o,data); }
+    else arr.push({_id:id,...data});
+  };
+  return Promise.all(consultas.map(q=>new Promise(resolve=>{
+    let primera=true;
+    const un=onSnapshot(q,snap=>{
+      if(primera){ primera=false; snap.docs.forEach(d=>upsert(d.id,d.data())); resolve(); return; }
+      let hubo=false;
+      // Un pedido que sale de una consulta (p. ej. ya no está pendiente) no se borra: solo se actualiza.
+      snap.docChanges().forEach(ch=>{ if(ch.type!=='removed'){ upsert(ch.doc.id,ch.doc.data()); hubo=true; } });
+      if(hubo&&trasCambio) trasCambio();
+    },err=>{ console.warn('Escucha pedidos:',err); if(primera){primera=false;resolve();} });
+    window._unsubs.push(un);
+  })));
+}
+// Fiados de la tienda: los que siguen pendientes y los de los últimos días.
+async function leerFiadosRecientes(){
+  const desde=_fechaHace(DIAS_PEDIDOS);
+  const [a,b]=await Promise.all([
+    getDocs(query(negRef('fiados'),where('estado','==','pendiente'))),
+    getDocs(query(negRef('fiados'),where('fecha','>=',desde)))
+  ]);
+  const m=new Map(); [...a.docs,...b.docs].forEach(d=>m.set(d.id,{_id:d.id,...d.data()}));
+  return [...m.values()];
+}
 async function cargarDatos() {
   pararEscuchas();
   mostrarCargando(true);
   try {
+    // La configuración se lee primero para saber el rol: el entregador no necesita los productos.
+    const cfgPre = await getDoc(cfgDoc()).catch(()=>({exists:()=>false}));
+    const emailPre = (auth.currentUser?.email||'').toLowerCase();
+    const esEntregadorPre = cfgPre.exists() && ((cfgPre.data().entregadores||[]).includes(emailPre)) && !((cfgPre.data().vendedores||[]).includes(emailPre));
     const [, ventas, fiados, , gastos, proveedores, cfgSnap] = await Promise.all([
-      escucharCol('productos','productos',refrescarEnVivo),
+      esEntregadorPre ? Promise.resolve() : escucharCol('productos','productos',refrescarEnVivo),
       leerColCache('ventas').catch(()=>[]),
-      leerCol('fiados').catch(()=>[]),
-      escucharCol('pedidos','pedidos',refrescarEnVivo),
+      leerFiadosRecientes().catch(()=>[]),
+      escucharPedidos(refrescarEnVivo),
       leerColCache('gastos').catch(()=>[]),
       leerCol('proveedores').catch(()=>[]),
-      getDoc(cfgDoc()).catch(()=>({exists:()=>false}))
+      Promise.resolve(cfgPre)
     ]);
     S.ventas      = ventas;
     S.fiados      = fiados;
@@ -2311,7 +2353,7 @@ function renderPedidos(){
   const email=auth.currentUser?.email||'';
   const esVend=S.rol==='vendedor';
   document.getElementById('pedidos-sub').textContent=esVend
-    ?'Tus pedidos · '+email:'Todos los pedidos del negocio';
+    ?'Tus pedidos · '+email:'Pedidos de los últimos 60 días, más los pendientes, en entrega y con fiado';
   // Excluir cancelados de las estadísticas
   const pend=S.pedidos.filter(p=>p.estado==='pendiente');
   const entr=S.pedidos.filter(p=>p.estado==='entregado'&&p.fechaEntrega===hoy());
@@ -2488,10 +2530,13 @@ window.recibirRuta=async function(ruta){
   const esperado=ps.reduce((a,p)=>a+(_cobro(p).efectivo||0),0);
   const inp=document.getElementById('rec-'+ruta); const contado=(inp&&inp.value!=='')?Number(inp.value):esperado;
   const dif=contado-esperado;
-  if(!confirm('Ruta '+ruta+'\nEfectivo esperado: '+fmt(esperado)+'\nEfectivo contado: '+fmt(contado)+(dif?'\nDiferencia: '+fmt(dif):'')+'\n\n¿Confirmar que lo recibiste? La plata entra a la caja.'))return;
+  if(!confirm('Ruta '+ruta+'\nEfectivo esperado: '+fmt(esperado)+'\nEfectivo que recibes: '+fmt(contado)+(dif<0?'\nFALTAN: '+fmt(-dif)+' (quedan como deuda del entregador)':(dif>0?'\nSobran: '+fmt(dif):''))+'\n\nA la caja entra solo lo que recibes ('+fmt(Math.min(contado,esperado))+' en efectivo + las transferencias). ¿Confirmar?'))return;
   const hora=new Date().toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'});
+  let resto=Math.min(contado,esperado);
+  const cierre={fecha:hoy(),esperado,contado,diferencia:dif,por:auth.currentUser?.email||''};
   for(const p of ps){
-    const c=_cobro(p); const ef=c.efectivo||0, tr=c.transf||0;
+    const c=_cobro(p); const tr=c.transf||0;
+    const ef=Math.min(c.efectivo||0,Math.max(0,resto)); resto-=ef;
     const itemsV=(ef+tr===p.total)?p.items:[];
     let primera=true;
     for(const [met,monto] of [['efectivo',ef],['transferencia',tr]]){
@@ -2500,11 +2545,27 @@ window.recibirRuta=async function(ruta){
       primera=false;
       const vId=await agregarDoc('ventas',vData); S.ventas.push({_id:vId,...vData});
     }
-    const cierre={fecha:hoy(),esperado,contado,diferencia:dif,por:auth.currentUser?.email||''};
-    p.rutaCierre=cierre; await guardarDoc('pedidos',p._id,{rutaCierre:cierre});
+    const upd={rutaCierre:cierre};
+    if(p===ps[0]&&dif<0) upd.deudaEntregador={monto:-dif,pagos:[]};
+    Object.assign(p,upd); await guardarDoc('pedidos',p._id,upd);
   }
   renderPedidos();
-  toast('✓ Ruta '+ruta+' recibida — '+fmt(contado)+' en efectivo'+(dif?' (diferencia '+fmt(dif)+')':''));
+  toast('✓ Ruta '+ruta+' recibida — '+fmt(Math.min(contado,esperado))+' en efectivo'+(dif<0?' · faltan '+fmt(-dif):''));
+};
+
+// ---- DUEÑO: el entregador paga lo que faltaba ----
+window.pagarFaltante=async function(ruta){
+  const p0=S.pedidos.find(p=>p.ruta===ruta&&p.deudaEntregador); if(!p0)return;
+  const d=p0.deudaEntregador; const pagado=(d.pagos||[]).reduce((a,x)=>a+x.monto,0); const debe=d.monto-pagado;
+  if(debe<=0){toast('Esa ruta no debe nada',false);return;}
+  const v=prompt('Ruta '+ruta+' · '+_mail(p0.entregador)+' debe '+fmt(debe)+'.\n¿Cuánto pagó ahora?',debe);
+  if(v===null)return;
+  const monto=Math.min(Number(v)||0,debe); if(monto<=0){toast('Monto no válido',false);return;}
+  const vData={fecha:hoy(),hora:new Date().toLocaleTimeString('es-CO',{hour:'2-digit',minute:'2-digit'}),pago:'efectivo',total:monto,items:[],esAbono:true,cliente:'Faltante ruta '+ruta+' · '+_mail(p0.entregador),pagoCliente:monto,vueltos:0,gananciaProporcional:0,nota:'Pago de faltante de ruta'};
+  const vId=await agregarDoc('ventas',vData); S.ventas.push({_id:vId,...vData});
+  d.pagos=(d.pagos||[]).concat([{fecha:hoy(),monto}]);
+  await guardarDoc('pedidos',p0._id,{deudaEntregador:d});
+  renderPedidos(); toast('✓ Pago de '+fmt(monto)+' registrado'+(debe-monto>0?' · aún debe '+fmt(debe-monto):' · ya no debe nada'));
 };
 
 // ---- DUEÑO: comisiones ----
@@ -2523,7 +2584,9 @@ window.renderRutasPanel=function(){
   const todas=S.pedidos.filter(p=>p.ruta&&p.estado!=='cancelado');
   const rutas={}; todas.forEach(p=>{(rutas[p.ruta]=rutas[p.ruta]||[]).push(p);});
   const abiertas=Object.keys(rutas).filter(r=>!rutas[r].every(p=>p.rutaCierre)).sort().reverse();
-  const cerradas=Object.keys(rutas).filter(r=>rutas[r].every(p=>p.rutaCierre)).sort().reverse().slice(0,5);
+  const _debe=r=>{const q=rutas[r].find(p=>p.deudaEntregador); if(!q)return 0; const d=q.deudaEntregador; return d.monto-(d.pagos||[]).reduce((a,x)=>a+x.monto,0);};
+  const cerradas=Object.keys(rutas).filter(r=>rutas[r].every(p=>p.rutaCierre)).sort().reverse().filter((r,i)=>i<5||_debe(r)>0);
+  const totalDebe=cerradas.reduce((a,r)=>a+_debe(r),0);
   let h=`<div class="card" style="margin-bottom:14px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
     <div style="font-weight:600;font-size:14px">🚚 Rutas de entrega</div>
     <div style="display:flex;gap:8px;align-items:center"><select class="fi" id="ruta-entregador" style="min-width:160px">${ents.map(e=>`<option value="${e}">${_mail(e)}</option>`).join('')||'<option value="">(sin entregadores)</option>'}</select>
@@ -2544,8 +2607,8 @@ window.renderRutasPanel=function(){
       ${faltan?`<span style="font-size:12px;color:var(--t3)">Faltan ${faltan} pedido(s) por entregar</span>`:`<input class="fi" type="number" id="rec-${r}" placeholder="${esperado}" style="width:130px" title="Lo que contaste"><button class="btn bp" onclick="recibirRuta('${r}')">✓ Recibí</button>`}</div></div>`;
   });
   if(cerradas.length){
-    h+=`<div style="font-weight:600;font-size:13px;margin:12px 0 6px">Rutas cerradas recientes</div><div class="tw"><table><thead><tr><th>Ruta</th><th>Entregador</th><th>Esperado</th><th>Contado</th><th>Diferencia</th></tr></thead><tbody>`+
-    cerradas.map(r=>{const c=rutas[r][0].rutaCierre;return `<tr><td>${r}</td><td>${_mail(rutas[r][0].entregador)}</td><td class="mono">${fmt(c.esperado)}</td><td class="mono">${fmt(c.contado)}</td><td class="mono" style="color:${c.diferencia?'var(--danger)':'var(--accent)'};font-weight:600">${fmt(c.diferencia)}</td></tr>`;}).join('')+`</tbody></table></div>`;
+    h+=`<div style="font-weight:600;font-size:13px;margin:12px 0 6px">Rutas cerradas recientes${totalDebe>0?` · <span style="color:var(--danger)">Entregadores deben ${fmt(totalDebe)}</span>`:''}</div><div class="tw"><table><thead><tr><th>Ruta</th><th>Entregador</th><th>Esperado</th><th>Recibido</th><th>Faltó</th><th>Debe</th><th></th></tr></thead><tbody>`+
+    cerradas.map(r=>{const c=rutas[r][0].rutaCierre; const dbe=_debe(r); return `<tr><td>${r}</td><td>${_mail(rutas[r][0].entregador)}</td><td class="mono">${fmt(c.esperado)}</td><td class="mono">${fmt(c.contado)}</td><td class="mono" style="color:${c.diferencia<0?'var(--danger)':'var(--t3)'}">${c.diferencia<0?fmt(-c.diferencia):(c.diferencia>0?'sobró '+fmt(c.diferencia):'—')}</td><td class="mono" style="font-weight:600;color:${dbe>0?'var(--danger)':'var(--accent)'}">${dbe>0?fmt(dbe):(c.diferencia<0?'Pagado':'—')}</td><td>${dbe>0?`<button class="btn bsm bp" onclick="pagarFaltante('${r}')">💵 Pagó</button>`:''}</td></tr>`;}).join('')+`</tbody></table></div>`;
   }
   h+='</div>';
 
@@ -2657,7 +2720,11 @@ window.cierreConfirmar=async function(){
     for(const i of _ci.items){
       if(i.dev>0){
         devs.push({_id:i._id||null,nombre:i.nombre,cant:i.dev,precio:i.precio,motivo:i.motivo,fecha:hoy(),por:email});
-        if(i.motivo==='Devolución a bodega'){ const pr=S.productos.find(x=>x._id===i._id); if(pr) await ajustarStock(pr,i.dev); }
+        if(i.motivo==='Devolución a bodega'&&i._id){
+          const pr=S.productos.find(x=>x._id===i._id);
+          if(pr) await ajustarStock(pr,i.dev);
+          else await setDoc(negDoc('productos',i._id),{stock:increment(i.dev)},{merge:true});
+        }
       }
     }
     const items=_ci.items.map(i=>{const {dev,motivo,...r}=i; return {...r,qty:(i.qty||1)-dev};}).filter(i=>i.qty>0||i.tipo==='granel');
@@ -4135,12 +4202,26 @@ window.renderFab=async function(){
   if(!tabs.find(t=>t[0]===f.tab)) f.tab='inv';
   document.getElementById('fab-tabs').innerHTML=tabs.map(([k,l])=>`<button class="btn ${f.tab===k?'bp':''}" onclick="fabTab('${k}')">${l}</button>`).join('');
   const fn={inv:fabHtmlInv,rec:fabHtmlRec,tan:fabHtmlTan,llen:fabHtmlLlen,perd:fabHtmlPerd,conf:fabHtmlConf}[f.tab];
-  document.getElementById('fab-body').innerHTML=fn();
+  document.getElementById('fab-body').innerHTML=(dueno?fabHtmlResumen():'')+fn();
   actualizarBadgeFab();
 };
 window.fabTab=function(t){ fabF().tab=t; renderFab(); };
 const fabVacio=(n,msg)=>`<tr><td colspan="${n}" style="text-align:center;color:var(--t3);padding:18px">${msg}</td></tr>`;
 
+// ───────── Resumen: cuánta plata hay en la fábrica (a costo) ─────────
+function fabHtmlResumen(){
+  const f=fabF();
+  const bodega=f.items.reduce((a,i)=>a+(i.stock||0)*(i.costo||0),0);
+  const tanques=f.tanques.filter(t=>t.estado==='abierto').reduce((a,t)=>a+(t.litros||0)*fabCostoLitro(t),0);
+  const pend=f.llenados.filter(l=>l.estado==='pendiente').reduce((a,l)=>a+(l.tipo==='materia'?(l.costoUnidad||0)*(l.cantidad||0):l.tipo==='granel'?(l.costoLitro||0)*(l.litros||0):(l.costoTarro||0)*(l.tarros||0)),0);
+  const k=(t,v,sub,c)=>`<div class="sc"><div class="sc-label">${t}</div><div class="sc-val" style="${c?'color:'+c:''}">${fmt(Math.round(v))}</div><div style="font-size:10px;color:var(--t3);margin-top:3px">${sub}</div></div>`;
+  return `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:14px">
+    ${k('💰 Plata en la fábrica',bodega+tanques+pend,'a precio de costo','var(--accent)')}
+    ${k('📦 En bodega',bodega,'materias primas, envases, tapas...')}
+    ${k('🛢️ En tanques',tanques,'producto hecho por envasar')}
+    ${k('🧴 Por confirmar',pend,'llenados esperando que los confirmes')}
+  </div>`;
+}
 // ───────── 1. INVENTARIO ─────────
 function fabHtmlInv(){
   const f=fabF();
