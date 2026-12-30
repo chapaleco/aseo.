@@ -168,6 +168,30 @@ async function _cacheCambio(col,id,data,op){
     await _idbSet('col_'+col,{items,lastFull:c.lastFull});
   }catch(e){}
 }
+
+window.reiniciarSistema = async function(){
+  if(S.rol!=='dueno'){ toast('Solo el dueño puede hacer esto'); return; }
+  const t=prompt('⚠️ Esto BORRA todo (tienda y fábrica) y no se puede deshacer.\n\nPara confirmar escribe: BORRAR');
+  if(t!=='BORRAR'){ toast('Cancelado, no se borró nada'); return; }
+  const cols=['productos','ventas','fiados','pedidos','gastos','proveedores','fab_items','fab_recetas','fab_tanques','fab_llenados','fab_perdidas'];
+  try{
+    pararEscuchas();
+    let total=0;
+    for(const col of cols){
+      const snap=await getDocs(negRef(col));
+      const ds=snap.docs;
+      for(let i=0;i<ds.length;i+=25){
+        await Promise.all(ds.slice(i,i+25).map(d=>deleteDoc(d.ref)));
+        total+=Math.min(25,ds.length-i);
+        toast('Borrando '+col+'... ('+total+')');
+      }
+    }
+    await setDoc(cfgDoc(),{combos:[],gruposMayor:[]},{merge:true});
+    for(const col of COLS_CACHE){ try{await _idbDel('col_'+col);}catch(e){} }
+    alert('Listo: se borraron '+total+' registros. La página se va a recargar.');
+    location.reload();
+  }catch(e){ console.error(e); alert('Error borrando: '+(e.message||e)+'\nVuelve a intentarlo.'); }
+};
 window.recargarTodoDesdeNube = async function(){
   if(!confirm('Se volverán a leer todos los datos desde la nube. ¿Continuar?'))return;
   for(const col of COLS_CACHE){ try{await _idbDel('col_'+col);}catch(e){} }
@@ -264,6 +288,8 @@ function aplicarRol() {
   const btnAgregar = document.getElementById('btn-agregar-prod');
   if(btnAgregar) btnAgregar.style.display = esVendedor ? 'none' : 'inline-flex';
   const btnImp=document.getElementById('btn-importar'); if(btnImp) btnImp.style.display = (S.rol==='dueno') ? 'inline-flex' : 'none';
+  const btnGm=document.getElementById('btn-gm'); if(btnGm) btnGm.style.display = (S.rol==='dueno') ? 'inline-flex' : 'none';
+  const btnCmb=document.getElementById('btn-combos'); if(btnCmb) btnCmb.style.display = (S.rol==='dueno') ? 'inline-flex' : 'none';
   // Ir a pedidos si es vendedor
   const navFab=document.getElementById('nav-fabrica');
   if(navFab) navFab.style.display = esVendedor ? 'none' : 'flex';
@@ -584,6 +610,259 @@ window.guardarEmpacar=async function(id){
   finally{ window._empBusy=false; }
 };
 
+
+// ══════════════════════════════════════════
+//  COMBOS: piezas fijas + opciones a escoger (ej. escoba + palo a elección)
+//  Al vender se agregan las piezas sueltas al carrito, cada una con su precio y su stock.
+// ══════════════════════════════════════════
+const _cE=t=>String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+const _cProd=id=>S.productos.find(x=>x._id===id);
+const _cStock=id=>{const p=_cProd(id);return p?(p.stock||0):0;};
+function cmbDisp(c){
+  const cf=c.cants||{};
+  const a=[...(c.fijos||[]).map(id=>Math.floor(_cStock(id)/(cf[id]||1))),...(c.grupos||[]).map(g=>(g.prods||[]).reduce((t,id)=>t+Math.floor(_cStock(id)/(g.cant||1)),0))];
+  return a.length?Math.min(...a):0;
+}
+window._cmbD=null;
+window.abrirCombos=function(){ cmbLista(); abrirMo('mo-cmb'); };
+window.cmbLista=function(){
+  const l=S.config.combos||[];
+  document.getElementById('mo-cmb-body').innerHTML=`<div class="mt2">🧩 Combos</div>
+  <div style="font-size:12px;color:var(--t3);margin-bottom:10px">Un combo junta piezas de tu inventario. Al venderlo eliges las opciones (por ejemplo el palo) y el sistema suma el precio de cada pieza y descuenta cada una del stock.</div>
+  ${l.length?l.map((c,i)=>`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border)">
+    <div><div style="font-weight:600;font-size:13px">${_cE(c.nombre)}</div><div style="font-size:11px;color:var(--t3)">${(c.fijos||[]).map(id=>_cE(_cProd(id)?.nombre||'?')).join(' + ')}${(c.grupos||[]).map(g=>' + ['+_cE(g.etiqueta||'opción')+': '+(g.prods||[]).length+' opciones]').join('')} · disponibles: ${cmbDisp(c)}</div></div>
+    <div style="display:flex;gap:5px"><button class="btn bsm" onclick="cmbEditar(${i})">✏️</button><button class="btn bsm bd" onclick="cmbBorrar(${i})">🗑</button></div></div>`).join(''):'<div style="color:var(--t3);font-size:13px;padding:10px 0">Aún no hay combos.</div>'}
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-cmb')">Cerrar</button><button class="btn bp" onclick="cmbEditar(-1)">+ Nuevo combo</button></div>`;
+};
+window.cmbBorrar=async function(i){
+  const l=S.config.combos||[]; if(!l[i]||!confirm('¿Borrar el combo "'+l[i].nombre+'"? Los productos no se tocan.')) return;
+  l.splice(i,1); S.config.combos=l; await setDoc(cfgDoc(),{combos:l},{merge:true}); cmbLista(); toast('Combo borrado');
+};
+window.cmbEditar=function(i){
+  const c=i>=0?(S.config.combos||[])[i]:null;
+  _cmbD=c?JSON.parse(JSON.stringify(c)):{nombre:'',fijos:[],grupos:[]}; _cmbD._i=i; cmbForm();
+};
+function cmbForm(){
+  const d=_cmbD;
+  const chips=(arr,fn)=>arr.map(id=>`<span style="display:inline-flex;align-items:center;gap:5px;background:var(--s2);border-radius:14px;padding:3px 9px;font-size:12px;margin:2px">${_cE(_cProd(id)?.nombre||'?')} <b style="cursor:pointer" onclick="${fn}('${id}')">✕</b></span>`).join('')||'<span style="font-size:12px;color:var(--t3)">Ninguna</span>';
+  document.getElementById('mo-cmb-body').innerHTML=`<div class="mt2">${d._i>=0?'✏️ Editar combo':'🧩 Nuevo combo'}</div>
+  <div class="fg"><label class="fl">Nombre del combo *</label><input class="fi" value="${_cE(d.nombre)}" oninput="_cmbD.nombre=this.value" placeholder="Ej: Escoba con palo"></div>
+  <div class="fg mt8"><label class="fl">Piezas fijas (siempre van en el combo)</label>
+    <div>${d.fijos.length?d.fijos.map(id=>`<span style="display:inline-flex;align-items:center;gap:5px;background:var(--s2);border-radius:14px;padding:3px 9px;font-size:12px;margin:2px">${_cE(_cProd(id)?.nombre||'?')} × <input type="number" min="1" value="${(d.cants||{})[id]||1}" style="width:42px;padding:1px 4px;font-size:12px" oninput="_cmbD.cants=_cmbD.cants||{};_cmbD.cants['${id}']=Math.max(1,parseInt(this.value)||1)"> <b style="cursor:pointer" onclick="cmbQuitar('fijo',-1,'${id}')">✕</b></span>`).join(''):'<span style="font-size:12px;color:var(--t3)">Ninguna</span>'}</div>
+    <input class="fi" id="cmb-q-fijo" placeholder="Buscar producto para agregar…" oninput="cmbBuscar('fijo')" autocomplete="off"><div id="cmb-r-fijo"></div></div>
+  ${d.grupos.map((g,gi)=>`<div style="border:1px solid var(--border);border-radius:var(--rs);padding:10px;margin-top:10px">
+    <div style="display:flex;gap:8px;align-items:center"><input class="fi" style="flex:1" value="${_cE(g.etiqueta)}" oninput="_cmbD.grupos[${gi}].etiqueta=this.value" placeholder="Qué se escoge (Ej: Palo)"><span style="font-size:12px;white-space:nowrap">× <input type="number" min="1" value="${g.cant||1}" title="Cuántas piezas de la opción escogida lleva el combo" style="width:46px;padding:2px 4px" oninput="_cmbD.grupos[${gi}].cant=Math.max(1,parseInt(this.value)||1)"></span><button class="btn bsm bd" onclick="cmbQuitarGrupo(${gi})">Quitar</button></div>
+    <div style="margin:6px 0">${chips(g.prods,'cmbQuitar.bind(null,'+gi+',-1)')}</div>
+    <input class="fi" id="cmb-q-${gi}" placeholder="Buscar producto para agregar como opción…" oninput="cmbBuscar(${gi})" autocomplete="off"><div id="cmb-r-${gi}"></div></div>`).join('')}
+  <button class="btn bsm mt8" onclick="cmbAddGrupo()">+ Agregar algo a escoger (palo, color…)</button>
+  <div class="ma"><button class="btn" onclick="cmbLista()">Volver</button><button class="btn bp" onclick="cmbGuardar()">Guardar combo</button></div>`;
+}
+// quitar: se llama con (destino, -1, id)
+window.cmbQuitar=function(dest,_x,id){ if(dest==='fijo') _cmbD.fijos=_cmbD.fijos.filter(x=>x!==id); else _cmbD.grupos[dest].prods=_cmbD.grupos[dest].prods.filter(x=>x!==id); cmbForm(); };
+window.cmbQuitarGrupo=function(gi){ _cmbD.grupos.splice(gi,1); cmbForm(); };
+window.cmbAddGrupo=function(){ _cmbD.grupos.push({etiqueta:'',prods:[],cant:1}); cmbForm(); };
+window.cmbBuscar=function(dest){
+  const q=document.getElementById('cmb-q-'+dest).value.toLowerCase().trim(); const el=document.getElementById('cmb-r-'+dest);
+  if(!q){ el.innerHTML=''; return; }
+  const ya=dest==='fijo'?_cmbD.fijos:_cmbD.grupos[dest].prods;
+  const f=S.productos.filter(p=>p.tipo!=='granel'&&!p.kit&&String(p.nombre||'').toLowerCase().includes(q)&&!ya.includes(p._id)).slice(0,12);
+  el.innerHTML=f.length?f.map(p=>`<div class="pri" onclick="cmbAdd('${dest}','${p._id}')"><span>${_cE(p.nombre)}</span><span style="font-size:12px;color:var(--a-d)">${fmt(p.venta)} · hay ${p.stock}</span></div>`).join(''):'<div style="font-size:12px;color:var(--t3);padding:6px 0">Sin resultados</div>';
+};
+window.cmbAdd=function(dest,id){ if(dest==='fijo') _cmbD.fijos.push(id); else _cmbD.grupos[dest].prods.push(id); cmbForm(); };
+window.cmbGuardar=async function(){
+  const d=_cmbD; const nombre=(d.nombre||'').trim();
+  if(!nombre){ toast('Escribe el nombre del combo',false); return; }
+  const grupos=d.grupos.filter(g=>g.prods.length).map(g=>({etiqueta:(g.etiqueta||'').trim()||'Opción',prods:g.prods,cant:g.cant||1}));
+  const cants={}; d.fijos.forEach(id=>{ const n=(d.cants||{})[id]||1; if(n>1) cants[id]=n; });
+  if(!d.fijos.length&&!grupos.length){ toast('Agrega al menos una pieza',false); return; }
+  if(d.grupos.some(g=>!g.prods.length)){ toast('Hay una opción sin productos: agrégale o quítala',false); return; }
+  const c={id:d.id||('c'+Date.now()),nombre,fijos:d.fijos,cants,grupos};
+  const l=[...(S.config.combos||[])]; if(d._i>=0) l[d._i]=c; else l.push(c);
+  S.config.combos=l; await setDoc(cfgDoc(),{combos:l},{merge:true}); cmbLista(); toast('Combo guardado');
+};
+
+// Agrega el combo al carrito como UNA sola tarjeta (por dentro quedan las piezas, para que el stock y los reportes sigan bien)
+function cmbEmpujar(c,parts,dest){
+  const ped=dest==='pedido'; const cart=ped?pedidoCarrito:S.carrito;
+  for(const x of parts){ const p=_cProd(x.id); const ya=cart.filter(l=>l._id===x.id).reduce((a,l)=>a+(l.qty||0),0);
+    if(!p||ya+x.cant>(p.stock||0)){ toast('Sin más stock de '+(p?p.nombre:'una pieza'),false); return false; } }
+  const key=c.id+'|'+parts.map(x=>x.id+'*'+x.cant).sort().join(',');
+  parts.forEach(x=>{ const p=_cProd(x.id); const ex=cart.find(l=>l._cmb===key&&l._id===x.id);
+    if(ex){ ex.qty+=x.cant; ex.maxStock=p.stock; }
+    else cart.push({_id:p._id,nombre:p.nombre,precio:p.venta,precioNormal:p.venta,qty:x.cant,tipo:'unidad',maxStock:p.stock,precioMayor:p.precioMayor||0,cantMinMayor:p.cantMinMayor||0,_cmb:key,_cmbNombre:c.nombre,_cmbCant:x.cant}); });
+  const bs=document.getElementById(ped?'ped-search':'v-search'), br=document.getElementById(ped?'ped-results':'v-results');
+  if(bs) bs.value=''; if(br) br.style.display='none';
+  if(ped) renderPedidoCarrito(); else renderCarrito();
+  return true;
+}
+function cmbVista(cart){
+  const out=[], vistos={};
+  cart.forEach((c,i)=>{
+    if(!c._cmb){ out.push({c,i}); return; }
+    if(!vistos[c._cmb]){ vistos[c._cmb]={combo:true,key:c._cmb,nombre:c._cmbNombre||'Combo',lines:[]}; out.push(vistos[c._cmb]); }
+    vistos[c._cmb].lines.push(c);
+  });
+  out.forEach(v=>{ if(v.combo){ v.qty=Math.round(v.lines[0].qty/(v.lines[0]._cmbCant||1)); v.unit=v.lines.reduce((a,l)=>a+l.precio*(l._cmbCant||1),0); v.total=v.lines.reduce((a,l)=>a+l.precio*l.qty,0); v.detalle=v.lines.map(l=>((l._cmbCant||1)>1?(l._cmbCant+'× '):'')+l.nombre).join(' + '); v.mayor=v.lines.some(l=>l.precioNormal!=null&&l.precio<l.precioNormal); } });
+  return out;
+}
+function cmbTarjeta(v,dest){
+  const d=dest==='ped'?'ped':'venta';
+  return `<div class="cart-item" style="${d==='ped'?'padding:4px 0;border-bottom:1px solid var(--border)':''}">
+    <div style="flex:1;min-width:0"><div style="font-weight:500;font-size:13px">🧩 ${_cE(v.nombre)}</div>
+      <div style="font-size:11px;color:var(--t3)">${_cE(v.detalle)}</div>
+      <div style="font-size:11px;color:var(--t3)">${fmt(v.unit)} c/u${v.mayor?'<span style="color:var(--purple);margin-left:4px">🏷️ Mayor</span>':''}</div></div>
+    <div class="qc"><div class="qb" onclick="cmbLineaCant('${_cE(v.key)}',-1,'${d}')">−</div><span style="min-width:28px;text-align:center;font-weight:600;font-size:13px">${v.qty}</span><div class="qb" onclick="cmbLineaCant('${_cE(v.key)}',1,'${d}')">+</div>
+      <span style="font-weight:500;min-width:64px;text-align:right;font-size:13px">${fmt(v.total)}</span>
+      <div class="qb" onclick="cmbLineaQuitar('${_cE(v.key)}','${d}')" style="color:var(--danger)">×</div></div></div>`;
+}
+window.cmbLineaCant=function(key,d,dest){
+  const ped=dest==='ped'; const cart=ped?pedidoCarrito:S.carrito; const ls=cart.filter(x=>x._cmb===key); if(!ls.length) return;
+  if(d>0){ for(const l of ls){ const p=_cProd(l._id); const tot=cart.filter(x=>x._id===l._id).reduce((a,x)=>a+(x.qty||0),0); if(!p||tot+d*(l._cmbCant||1)>(p.stock||0)){ toast('Sin más stock de '+(p?p.nombre:'una pieza'),false); return; } } }
+  ls.forEach(l=>{ l.qty+=d*(l._cmbCant||1); });
+  if(ls[0].qty<=0){ const n=cart.filter(x=>x._cmb!==key); cart.length=0; n.forEach(x=>cart.push(x)); }
+  if(ped) renderPedidoCarrito(); else renderCarrito();
+};
+window.cmbLineaQuitar=function(key,dest){
+  const ped=dest==='ped'; const cart=ped?pedidoCarrito:S.carrito; const n=cart.filter(x=>x._cmb!==key); cart.length=0; n.forEach(x=>cart.push(x));
+  if(ped) renderPedidoCarrito(); else renderCarrito();
+};
+
+// ── Vender un combo ──
+let _cmbSel={}, _cmbDest='venta', _cmbCur=null;
+function cmbCoincide(q){ q=String(q||'').toLowerCase().trim(); return q?(S.config.combos||[]).map((c,i)=>({c,i})).filter(x=>String(x.c.nombre).toLowerCase().includes(q)):[]; }
+function cmbFilas(q,dest){
+  return cmbCoincide(q).map(({c,i})=>{ const n=cmbDisp(c); const ag=n<=0;
+    return `<div class="pri" onclick="${ag?'toast(\'Combo agotado\',false)':'abrirCombo('+i+',\''+dest+'\')'}" style="${ag?'opacity:.5':''}"><span>🧩 ${_cE(c.nombre)}<span class="badge by" style="margin-left:5px">Combo</span>${ag?'<span class="badge br" style="margin-left:5px">Agotado</span>':''}</span><span style="font-size:12px;color:var(--t3)">elige opciones · hay ${n}</span></div>`; }).join('');
+}
+setTimeout(function(){
+  const bv=window.buscarProdVenta; window.buscarProdVenta=function(){ bv.apply(this,arguments);
+    const q=document.getElementById('v-search').value; const f=cmbFilas(q,'venta'); if(f){ const r=document.getElementById('v-results'); r.innerHTML=f+r.innerHTML; r.style.display='block'; } };
+  const bp=window.buscarProdPedido; window.buscarProdPedido=function(){ bp.apply(this,arguments);
+    const q=document.getElementById('ped-search').value; const f=cmbFilas(q,'pedido'); if(f){ const r=document.getElementById('ped-results'); r.innerHTML=f+r.innerHTML; r.style.display='block'; } };
+},0);
+window.abrirCombo=function(i,dest){
+  _cmbCur=(S.config.combos||[])[i]; _cmbDest=dest; _cmbSel={}; if(!_cmbCur) return;
+  const c=_cmbCur;
+  const cf=c.cants||{};
+  const fijos=(c.fijos||[]).map(id=>{const p=_cProd(id); const n=cf[id]||1; return p?`<div style="display:flex;justify-content:space-between;font-size:13px;padding:3px 0"><span>${n>1?n+'× ':''}${_cE(p.nombre)}</span><span>${fmt(p.venta*n)}${p.stock<n?' <b style="color:var(--danger)">· agotado</b>':''}</span></div>`:'';}).join('');
+  const grupos=(c.grupos||[]).map((g,gi)=>`<div style="margin-top:10px"><div style="font-size:12px;font-weight:600;margin-bottom:4px">${_cE(g.etiqueta)}${(g.cant||1)>1?' (lleva '+g.cant+' piezas)':''}</div>
+    ${g.prods.map(id=>{const p=_cProd(id); if(!p) return ''; const ag=p.stock<(g.cant||1);
+      return `<label style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 8px;border:1px solid var(--border);border-radius:var(--rs);margin-bottom:4px;${ag?'opacity:.4':'cursor:pointer'}"><span><input type="radio" name="cmb-g${gi}" ${ag?'disabled':''} onchange="cmbElegir(${gi},'${id}')"> ${_cE(p.nombre)}</span><span style="font-size:12px">${fmt(p.venta*(g.cant||1))}${(g.cant||1)>1?' ('+g.cant+' × '+fmt(p.venta)+')':''} · hay ${p.stock}</span></label>`;}).join('')}</div>`).join('');
+  document.getElementById('mo-cmb-body').innerHTML=`<div class="mt2">🧩 ${_cE(c.nombre)}</div>
+  ${fijos?`<div style="background:var(--s2);border-radius:var(--rs);padding:8px 10px">${fijos}</div>`:''}${grupos}
+  <div id="cmb-tot" style="font-size:15px;font-weight:700;margin-top:12px"></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-cmb')">Cancelar</button><button class="btn bp" onclick="cmbAgregar()">Agregar</button></div>`;
+  abrirMo('mo-cmb'); cmbTot();
+};
+window.cmbElegir=function(gi,id){ _cmbSel[gi]=id; cmbTot(); };
+function cmbParts(c){
+  const cf=c.cants||{}; const sel=Object.keys(_cmbSel).length;
+  return [...(c.fijos||[]).map(id=>({id,cant:cf[id]||1})),...Object.entries(_cmbSel).map(([gi,id])=>({id,cant:(c.grupos[gi].cant||1)}))];
+}
+function cmbTot(){
+  const c=_cmbCur; if(!c) return;
+  const t=cmbParts(c).reduce((a,x)=>a+(_cProd(x.id)?.venta||0)*x.cant,0);
+  const falta=(c.grupos||[]).length-Object.keys(_cmbSel).length;
+  document.getElementById('cmb-tot').innerHTML='Total: '+fmt(t)+(falta>0?` <span style="font-size:12px;font-weight:400;color:var(--t3)">· falta escoger ${falta}</span>`:'');
+}
+window.cmbAgregar=function(){
+  const c=_cmbCur; if(!c) return;
+  if(Object.keys(_cmbSel).length<(c.grupos||[]).length){ toast('Escoge todas las opciones',false); return; }
+  const parts=cmbParts(c);
+  const sin=parts.filter(x=>_cStock(x.id)<x.cant); if(sin.length){ toast('Agotado: '+sin.map(x=>_cProd(x.id)?.nombre).join(', '),false); return; }
+  cerrarMo('mo-cmb');
+  if(cmbEmpujar(c,parts,_cmbDest)) toast('🧩 '+c.nombre+' agregado');
+};
+
+
+// ══════════════════════════════════════════
+//  GRUPOS DE MAYORISTA: las unidades de todos los productos del grupo se suman
+//  (ej. 8 escobas surtidas). Al llegar al mínimo, cada pieza usa su propio precio mayorista.
+// ══════════════════════════════════════════
+const _gmDe=p=>(S.config.gruposMayor||[]).find(g=>g.id===p.grupoMayor);
+function aplicarGrupos(cart){
+  const gs=S.config.gruposMayor||[]; if(!gs.length||!cart||!cart.length) return;
+  const suma={};
+  cart.forEach(c=>{ if(c.tipo!=='unidad') return; const p=S.productos.find(x=>x._id===c._id); if(p&&p.grupoMayor) suma[p.grupoMayor]=(suma[p.grupoMayor]||0)+(c.qty||0); });
+  cart.forEach(c=>{
+    if(c.tipo!=='unidad') return; const p=S.productos.find(x=>x._id===c._id); if(!p||!p.grupoMayor) return;
+    const g=gs.find(x=>x.id===p.grupoMayor); if(!g) return;
+    c.precioNormal=p.venta; c.precioMayor=p.precioMayor||0;
+    c.precio=((suma[g.id]||0)>=g.min&&p.precioMayor>0)?p.precioMayor:p.venta;
+  });
+}
+const _gE=t=>String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
+const _gNorm=t=>String(t||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+async function _gGuardar(l){ S.config.gruposMayor=l; await setDoc(cfgDoc(),{gruposMayor:l},{merge:true}); }
+window.abrirGrupos=function(){ gmLista(); abrirMo('mo-gm'); };
+window.gmLista=function(){
+  const l=S.config.gruposMayor||[];
+  document.getElementById('mo-gm-body').innerHTML=`<div class="mt2">🏷️ Grupos de mayorista</div>
+  <div style="font-size:12px;color:var(--t3);margin-bottom:10px">Los productos de un mismo grupo suman sus unidades para llegar al mínimo del mayorista. Cada producto sigue cobrando su propio precio mayorista.</div>
+  ${l.length?l.map(g=>{const n=S.productos.filter(p=>p.grupoMayor===g.id).length;return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border)">
+    <div><div style="font-weight:600;font-size:13px">${_gE(g.nombre)}</div><div style="font-size:11px;color:var(--t3)">Mayorista desde ${g.min} unidades · ${n} producto${n===1?'':'s'}</div></div>
+    <div style="display:flex;gap:5px"><button class="btn bsm bp" onclick="gmVer('${g.id}')">Abrir</button><button class="btn bsm bd" onclick="gmBorrar('${g.id}')">🗑</button></div></div>`;}).join(''):'<div style="color:var(--t3);font-size:13px;padding:10px 0">Aún no hay grupos.</div>'}
+  <div style="border:1px solid var(--border);border-radius:var(--rs);padding:10px;margin-top:12px"><div style="font-size:12px;font-weight:600;margin-bottom:6px">Nuevo grupo</div>
+    <div class="form-row"><div class="fg"><label class="fl">Nombre *</label><input class="fi" id="gm-nom" placeholder="Ej: Escobas"></div>
+    <div class="fg"><label class="fl">Mayorista desde (unidades) *</label><input class="fi" id="gm-min" type="number" min="2" value="8"></div></div>
+    <div class="ma" style="margin-top:8px"><button class="btn bp" onclick="gmCrear()">Crear grupo</button></div></div>
+  <div class="ma"><button class="btn" onclick="cerrarMo('mo-gm')">Cerrar</button></div>`;
+};
+window.gmCrear=async function(){
+  const nombre=document.getElementById('gm-nom').value.trim(), min=parseInt(document.getElementById('gm-min').value)||0;
+  if(!nombre){ toast('Escribe el nombre del grupo',false); return; }
+  if(min<2){ toast('El mínimo debe ser 2 o más',false); return; }
+  const g={id:'g'+Date.now(),nombre,min}; await _gGuardar([...(S.config.gruposMayor||[]),g]); gmVer(g.id); toast('Grupo creado');
+};
+window.gmBorrar=async function(id){
+  const g=(S.config.gruposMayor||[]).find(x=>x.id===id); if(!g) return;
+  if(!confirm('¿Borrar el grupo "'+g.nombre+'"? Los productos vuelven a su mayorista normal.')) return;
+  const miembros=S.productos.filter(p=>p.grupoMayor===id);
+  for(let i=0;i<miembros.length;i+=20) await Promise.all(miembros.slice(i,i+20).map(async p=>{ p.grupoMayor=''; await guardarDoc('productos',p._id,{grupoMayor:''}); }));
+  await _gGuardar((S.config.gruposMayor||[]).filter(x=>x.id!==id)); gmLista(); toast('Grupo borrado');
+};
+window.gmVer=function(id){
+  const g=(S.config.gruposMayor||[]).find(x=>x.id===id); if(!g) return gmLista();
+  const m=S.productos.filter(p=>p.grupoMayor===id).sort((a,b)=>String(a.nombre).localeCompare(String(b.nombre),'es'));
+  const sinMay=m.filter(p=>!(p.precioMayor>0)).length;
+  document.getElementById('mo-gm-body').innerHTML=`<div class="mt2">🏷️ ${_gE(g.nombre)}</div>
+  <div class="form-row"><div class="fg"><label class="fl">Nombre</label><input class="fi" id="gm-nom" value="${_gE(g.nombre)}"></div>
+  <div class="fg"><label class="fl">Mayorista desde (unidades)</label><input class="fi" id="gm-min" type="number" min="2" value="${g.min}"></div></div>
+  <div class="ma" style="margin-top:6px"><button class="btn bsm" onclick="gmGuardarDatos('${id}')">Guardar nombre y mínimo</button></div>
+  <div style="font-size:12px;font-weight:600;margin:12px 0 4px">Productos del grupo (${m.length})</div>
+  ${sinMay?`<div style="font-size:11px;color:var(--danger);margin-bottom:4px">⚠️ ${sinMay} sin precio mayorista: seguirán cobrando precio normal.</div>`:''}
+  <div style="max-height:180px;overflow:auto;border:1px solid var(--border);border-radius:var(--rs);padding:4px 8px">${m.length?m.slice(0,60).map(p=>`<div style="display:flex;justify-content:space-between;font-size:12px;padding:3px 0"><span>${_gE(p.nombre)}</span><span>${fmt(p.venta)} · mayor ${p.precioMayor>0?fmt(p.precioMayor):'—'} <b style="cursor:pointer;margin-left:6px" onclick="gmQuitar('${id}','${p._id}')">✕</b></span></div>`).join('')+(m.length>60?`<div style="font-size:11px;color:var(--t3)">…y ${m.length-60} más</div>`:''):'<div style="font-size:12px;color:var(--t3);padding:6px 0">Aún no hay productos.</div>'}</div>
+  <div style="font-size:12px;font-weight:600;margin:12px 0 4px">Agregar productos al grupo</div>
+  <input class="fi" id="gm-q" placeholder="Buscar por nombre (Ej: escoba)" oninput="gmBuscar('${id}')" autocomplete="off">
+  <div id="gm-r" style="margin-top:6px"></div>
+  <div class="ma"><button class="btn" onclick="gmLista()">Volver</button></div>`;
+};
+window.gmGuardarDatos=async function(id){
+  const nombre=document.getElementById('gm-nom').value.trim(), min=parseInt(document.getElementById('gm-min').value)||0;
+  if(!nombre||min<2){ toast('Revisa el nombre y el mínimo (2 o más)',false); return; }
+  await _gGuardar((S.config.gruposMayor||[]).map(g=>g.id===id?{...g,nombre,min}:g)); gmVer(id); toast('Guardado');
+};
+window._gmCand=[];
+window.gmBuscar=function(id){
+  const q=_gNorm(document.getElementById('gm-q').value).trim().split(/\s+/).filter(Boolean); const el=document.getElementById('gm-r');
+  if(!q.length){ el.innerHTML=''; window._gmCand=[]; return; }
+  window._gmCand=S.productos.filter(p=>p.tipo!=='granel'&&!p.kit&&p.grupoMayor!==id&&q.every(w=>_gNorm(p.nombre).includes(w)));
+  const c=window._gmCand; const otros=c.filter(p=>p.grupoMayor).length;
+  el.innerHTML=c.length?`<div style="font-size:12px;margin-bottom:6px"><b>${c.length}</b> producto${c.length===1?'':'s'} coinciden: ${c.slice(0,4).map(p=>_gE(p.nombre)).join(', ')}${c.length>4?'…':''}</div>${otros?`<div style="font-size:11px;color:var(--t3);margin-bottom:6px">${otros} ya están en otro grupo y pasarían a este.</div>`:''}<button class="btn bp" onclick="gmAsignar('${id}')">Agregar los ${c.length} al grupo</button>`:'<div style="font-size:12px;color:var(--t3)">Sin resultados</div>';
+};
+window.gmAsignar=async function(id){
+  if(window._gmBusy) return; const c=window._gmCand||[]; if(!c.length) return;
+  window._gmBusy=true;
+  try{
+    for(let i=0;i<c.length;i+=20) await Promise.all(c.slice(i,i+20).map(async p=>{ p.grupoMayor=id; await guardarDoc('productos',p._id,{grupoMayor:id}); }));
+    window._gmCand=[]; gmVer(id); toast('✅ '+c.length+' producto(s) agregados al grupo');
+  }catch(e){ toast('Error: '+e.message,false); }
+  finally{ window._gmBusy=false; }
+};
+window.gmQuitar=async function(gid,pid){
+  const p=S.productos.find(x=>x._id===pid); if(!p) return; p.grupoMayor=''; await guardarDoc('productos',pid,{grupoMayor:''}); gmVer(gid);
+};
+
 window.abrirMo = (id) => document.getElementById(id).classList.add('open');
 window.cerrarMo= (id) => document.getElementById(id).classList.remove('open');
 document.addEventListener('DOMContentLoaded', () => {
@@ -786,7 +1065,7 @@ function renderInv() {
   const _tot=prods.length; const _vis=prods.slice(0,window._invN||60);
   document.getElementById('inv-tbody').innerHTML=prods.length?_vis.map(p=>`
     <tr class="${p.stock<=p.min?'low-stock':''}">
-      <td><div style="font-weight:500">${p.nombre}</div>${p.precioMayor&&p.cantMinMayor?`<div style="font-size:11px;color:var(--purple)">Mayor x${p.cantMinMayor}: ${fmt(p.precioMayor)}</div>`:''}</td>
+      <td><div style="font-weight:500">${p.nombre}</div>${p.grupoMayor&&_gmDe(p)?`<div style="font-size:11px;color:var(--purple)">Mayor (${_gmDe(p).nombre}, ${_gmDe(p).min} entre todo el grupo): ${fmt(p.precioMayor)}</div>`:p.precioMayor&&p.cantMinMayor?`<div style="font-size:11px;color:var(--purple)">Mayor x${p.cantMinMayor}: ${fmt(p.precioMayor)}</div>`:''}</td>
       <td><span class="mono" style="font-size:11px;color:var(--t3)">${p.barcode||'—'}</span></td>
       <td>${p.tipo==='granel'?`<span class="badge by">⚖️ Granel</span>`:'<span class="badge bb">📦 Unidad</span>'}</td>
       <td><span class="badge bb">${p.categoria||'—'}</span></td>
@@ -948,7 +1227,7 @@ window.buscarProdVenta = function() {
   if(!found.length){res.innerHTML='<div class="pri" style="color:var(--t3)">Sin resultados</div>';res.style.display='block';return;}
   res.innerHTML=_extra+found.map(p=>{
     const ag=p.stock<=0;
-    const mInfo=p.precioMayor&&p.cantMinMayor?`<span style="font-size:10px;color:var(--purple);margin-left:4px">Mayor x${p.cantMinMayor}</span>`:'';
+    const mInfo=p.grupoMayor&&_gmDe(p)?`<span style="font-size:10px;color:var(--purple);margin-left:4px">Mayor x${_gmDe(p).min} (${_gmDe(p).nombre})</span>`:p.precioMayor&&p.cantMinMayor?`<span style="font-size:10px;color:var(--purple);margin-left:4px">Mayor x${p.cantMinMayor}</span>`:'';
     return `<div class="pri" onclick="${ag?'toast(\'Agotado — recarga el stock\',false)':p.tipo==='granel'?'abrirGranel(\''+p._id+'\')':'agregarCarrito(\''+p._id+'\')'}" style="${ag?'opacity:.4;cursor:not-allowed':''}">
       <span>${p.nombre}${p.tipo==='granel'?'<span class="granel-chip">⚖️</span>':''}${mInfo}${ag?'<span class="badge br" style="margin-left:5px">Agotado</span>':''}</span>
       <span style="color:var(--a-d);font-weight:500;font-size:12px">${p.tipo==='granel'?fmt(p.precioUnidad)+'/'+p.unidad:fmt(p.venta)}</span>
@@ -960,10 +1239,10 @@ window.buscarProdVenta = function() {
 window.agregarCarrito = function(id) {
   const p=S.productos.find(x=>x._id===id);
   if(p.stock<=0){toast('Producto agotado',false);return;}
-  const ex=S.carrito.find(c=>c._id===id&&c.tipo==='unidad');
+  const ex=S.carrito.find(c=>c._id===id&&c.tipo==='unidad'&&!c._cmb);
   if(ex){if(ex.qty>=p.stock){toast('Sin más stock',false);return;}ex.qty++;}
   else S.carrito.push({_id:p._id,nombre:p.nombre,precio:p.venta,precioNormal:p.venta,qty:1,tipo:'unidad',maxStock:p.stock,precioMayor:p.precioMayor||0,cantMinMayor:p.cantMinMayor||0});
-  const item=S.carrito.find(c=>c._id===id&&c.tipo==='unidad');
+  const item=S.carrito.find(c=>c._id===id&&c.tipo==='unidad'&&!c._cmb);
   if(item.precioMayor&&item.cantMinMayor&&item.qty>=item.cantMinMayor){
     if(item.precio!==item.precioMayor){item.precio=item.precioMayor;toast('🏷️ Precio mayorista: '+p.nombre);}
   } else if(item) item.precio=item.precioNormal;
@@ -1045,6 +1324,7 @@ window.confirmarGranel = function() {
 };
 
 function renderCarrito() {
+  aplicarGrupos(S.carrito);
   const lista=document.getElementById('carrito');
   const res=document.getElementById('carrito-res');
   if(!S.carrito.length){
@@ -1052,18 +1332,20 @@ function renderCarrito() {
     res.innerHTML='<div style="color:var(--t3);font-size:13px">Sin productos</div>';return;
   }
   const total=S.carrito.reduce((a,c)=>a+c.precio*c.qty,0);
-  lista.innerHTML=S.carrito.map((c,i)=>`
+  const _vista=cmbVista(S.carrito);
+  const _itH=(c,i)=>`
     <div class="cart-item">
       <div style="flex:1;min-width:0"><div style="font-weight:500;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${c.nombre}</div>
-        <div style="font-size:11px;color:var(--t3)">${c.tipo==='granel'?fmt(c.precio)+' total':fmt(c.precio)+' c/u'}${c.precioMayor&&c.qty>=c.cantMinMayor?'<span style="color:var(--purple);margin-left:4px">🏷️ Mayor</span>':''}</div></div>
+        <div style="font-size:11px;color:var(--t3)">${c.tipo==='granel'?fmt(c.precio)+' total':fmt(c.precio)+' c/u'}${c.precioMayor&&c.precio<c.precioNormal?'<span style="color:var(--purple);margin-left:4px">🏷️ Mayor</span>':''}</div></div>
       <div class="qc">
         ${c.tipo==='unidad'?`<div class="qb" onclick="chgQty(${i},-1)">−</div><input type="number" min="1" max="${c.maxStock||999}" value="${c.qty}" onchange="setQty(${i},this.value)" onclick="this.select()" style="width:40px;text-align:center;font-weight:600;font-size:13px;border:1px solid var(--border);border-radius:var(--rs);padding:2px 4px;font-family:inherit">${'+'}<div class="qb" onclick="chgQty(${i},1)">+</div>`:''}
         <span style="font-weight:500;min-width:60px;text-align:right;font-size:13px">${fmt(c.precio*c.qty)}</span>
         <div class="qb" onclick="quitarItem(${i})" style="color:var(--danger)">×</div>
       </div>
-    </div>`).join('')+`<div class="cart-total"><span>Total</span><span style="color:var(--a-d)">${fmt(total)}</span></div>`;
+    </div>`;
+  lista.innerHTML=_vista.map(v=>v.combo?cmbTarjeta(v,'venta'):_itH(v.c,v.i)).join('')+`<div class="cart-total"><span>Total</span><span style="color:var(--a-d)">${fmt(total)}</span></div>`;
   res.innerHTML=`<div style="display:flex;flex-direction:column;gap:3px">
-    ${S.carrito.map(c=>`<div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--t2)">${c.nombre}</span><span>${fmt(c.precio*c.qty)}</span></div>`).join('')}
+    ${_vista.map(v=>v.combo?`<div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--t2)">🧩 ${v.nombre}${v.qty>1?' x'+v.qty:''}</span><span>${fmt(v.total)}</span></div>`:`<div style="display:flex;justify-content:space-between;font-size:12px"><span style="color:var(--t2)">${v.c.nombre}</span><span>${fmt(v.c.precio*v.c.qty)}</span></div>`).join('')}
     <div style="display:flex;justify-content:space-between;font-size:14px;font-weight:600;margin-top:8px;padding-top:8px;border-top:2px solid var(--border)"><span>Total</span><span style="color:var(--a-d)">${fmt(total)}</span></div>
   </div>`;
 }
@@ -1453,7 +1735,7 @@ function generarTextoTicket(v){
   if(v.cliente)t+=`Cliente: ${v.cliente}\n`;
   if(v.telefono)t+=`Tel: ${v.telefono}\n`;
   t+=lin+'\n';
-  v.items.forEach(i=>{
+  agrupaItems(v.items).forEach(i=>{
     t+=lj(i.nombre.substring(0,20),fmt(i.precio*(i.qty||1)))+'\n';
     if(i.tipo==='unidad'&&i.qty>1)t+='  '+i.qty+' x '+fmt(i.precio)+'\n';
   });
@@ -1486,9 +1768,20 @@ function generarEncabezadoTicket(v){
 
 // Cuerpo de la venta con el mismo orden de la factura de fiado:
 // recuadro CLIENTE (si hay nombre), tabla de productos y totales.
+function agrupaItems(items){
+  const out=[], vistos={};
+  (items||[]).forEach(i=>{
+    if(!i._cmb){ out.push(i); return; }
+    let g=vistos[i._cmb];
+    if(!g){ g={nombre:'🧩 '+(i._cmbNombre||'Combo'),partes:[],qty:Math.round((i.qty||1)/(i._cmbCant||1)),precio:0,tipo:'unidad'}; vistos[i._cmb]=g; out.push(g); }
+    g.partes.push(((i._cmbCant||1)>1?i._cmbCant+'× ':'')+i.nombre); g.precio+=(i.precio||0)*(i._cmbCant||1);
+  });
+  out.forEach(g=>{ if(g.partes){ g.nombre+=' ('+g.partes.join(' + ')+')'; } });
+  return out;
+}
 function generarCuerpoVentaHTML(v){
   const fila=(a,b,estilo='')=>`<div style="display:flex;justify-content:space-between;gap:6px;padding:2px 0;${estilo}"><span>${a}</span><span style="white-space:nowrap">${b}</span></div>`;
-  const items=(v.items||[]).map(i=>{
+  const items=agrupaItems(v.items).map(i=>{
     const cant=i.tipo==='granel'?((i.cantGranel||0)+' '+(i.unidad||'')):(i.qty||1);
     const pu=i.tipo==='granel'?i.precio:i.precio;
     const sub=i.tipo==='granel'?i.precio:(i.precio*(i.qty||1));
@@ -2164,10 +2457,10 @@ window.buscarProdPedido=function(){
 
 window.agregarProdPedido=function(id){
   const p=S.productos.find(x=>x._id===id);
-  const ex=pedidoCarrito.find(c=>c._id===id);
+  const ex=pedidoCarrito.find(c=>c._id===id&&!c._cmb);
   if(ex){if(ex.qty>=p.stock){toast('Sin más stock',false);return;}ex.qty++;}
   else pedidoCarrito.push({_id:p._id,nombre:p.nombre,precio:p.tipo==='granel'?precioGranel(p,1):p.venta,precioNormal:p.tipo==='granel'?p.precioUnidad:p.venta,qty:1,tipo:p.tipo||'unidad',maxStock:p.stock,precioMayor:p.precioMayor||0,cantMinMayor:p.cantMinMayor||0});
-  const item=pedidoCarrito.find(c=>c._id===id);
+  const item=pedidoCarrito.find(c=>c._id===id&&!c._cmb);
   if(item.precioMayor&&item.cantMinMayor&&item.qty>=item.cantMinMayor) item.precio=item.precioMayor;
   precioPedGranel(item);
   document.getElementById('ped-search').value='';
@@ -2176,11 +2469,12 @@ window.agregarProdPedido=function(id){
 };
 
 function renderPedidoCarrito(){
+  aplicarGrupos(pedidoCarrito);
   const el=document.getElementById('ped-carrito');
   if(!pedidoCarrito.length){el.innerHTML='<div style="color:var(--t3);font-size:12px;padding:6px 0">Sin productos aún — busca arriba</div>';return;}
   const total=pedidoCarrito.reduce((a,c)=>a+c.precio*c.qty,0);
   el.innerHTML=`<div style="background:var(--s2);border-radius:var(--rs);padding:10px;margin-bottom:4px">
-    ${pedidoCarrito.map((c,i)=>`
+    ${cmbVista(pedidoCarrito).map(v=>v.combo?cmbTarjeta(v,'ped'):((c,i)=>`
       <div style="display:flex;justify-content:space-between;align-items:center;padding:4px 0;font-size:13px;border-bottom:1px solid var(--border)">
         <span style="flex:1;font-weight:500">${c.nombre}${c.precio!==c.precioNormal?'<span style="font-size:10px;color:var(--purple);margin-left:4px">🏷️Mayor</span>':''}</span>
         <div style="display:flex;align-items:center;gap:5px">
@@ -2190,7 +2484,7 @@ function renderPedidoCarrito(){
           <span style="min-width:64px;text-align:right;font-weight:500">${fmt(c.precio*c.qty)}</span>
           <div class="qb" onclick="quitarProdPed(${i})" style="color:var(--danger)">×</div>
         </div>
-      </div>`).join('')}
+      </div>`)(v.c,v.i)).join('')}
     <div style="display:flex;justify-content:space-between;font-weight:600;font-size:14px;padding-top:8px;margin-top:4px">
       <span>Total pedido</span><span style="color:var(--a-d)">${fmt(total)}</span>
     </div>
@@ -2274,7 +2568,7 @@ window.verDetallePedido=function(id){
       </div>
     </div>
     <div style="background:var(--s2);border-radius:var(--rs);padding:10px;margin-bottom:10px">
-      ${p.items.map(i=>`
+      ${agrupaItems(p.items).map(i=>`
         <div style="display:flex;justify-content:space-between;font-size:13px;padding:4px 0;border-bottom:1px solid var(--border)">
           <span>${i.nombre} ×${i.qty}</span>
           <span style="font-weight:500">${fmt(i.precio*i.qty)}</span>
@@ -2434,7 +2728,7 @@ window.imprimirPedido=function(id){
   const dir=S.config.direccion||'';
   const msg=S.config.mensaje||'¡Gracias por su compra!';
 
-  const filas=p.items.map(i=>`
+  const filas=agrupaItems(p.items).map(i=>`
     <tr>
       <td style="padding:4px 6px;border-bottom:1px solid #eee">${i.nombre}</td>
       <td style="padding:4px 6px;border-bottom:1px solid #eee;text-align:center">${i.qty||1}</td>
@@ -4472,7 +4766,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
     </div>
 
     <div class="page" id="page-inventario">
-      <div class="ph"><div><div class="pt">Inventario</div><div class="ps">Productos de tu negocio</div></div><div style="display:flex;gap:8px"><button class="btn" id="btn-importar" onclick="abrirImportar()">📥 Cargar desde Excel</button><button class="btn" style="background:var(--a-l);color:var(--a-d);border:1px solid var(--a-d);font-weight:600" onclick="exportarInventarioExcel()">📥 Excel</button><button class="btn bp" id="btn-agregar-prod" onclick="abrirModalProd()">+ Agregar</button></div></div>
+      <div class="ph"><div><div class="pt">Inventario</div><div class="ps">Productos de tu negocio</div></div><div style="display:flex;gap:8px"><button class="btn" id="btn-gm" onclick="abrirGrupos()">🏷️ Grupos mayorista</button><button class="btn" id="btn-combos" onclick="abrirCombos()">🧩 Combos</button><button class="btn" id="btn-importar" onclick="abrirImportar()">📥 Cargar desde Excel</button><button class="btn" style="background:var(--a-l);color:var(--a-d);border:1px solid var(--a-d);font-weight:600" onclick="exportarInventarioExcel()">📥 Excel</button><button class="btn bp" id="btn-agregar-prod" onclick="abrirModalProd()">+ Agregar</button></div></div>
       <div class="card">
         <div style="display:flex;gap:9px;margin-bottom:13px;flex-wrap:wrap">
           <div class="pos-wrap" style="flex:1;min-width:160px"><input class="fi" id="inv-q" placeholder="🔍 Buscar por nombre o código de barras..." oninput="invBuscar()"></div>
@@ -4621,6 +4915,7 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
         <div class="card">
           <div style="font-size:13px;color:var(--t2);margin-bottom:14px">Cuenta: <span id="cfg-email" style="font-weight:500;color:var(--text)"></span></div>
           <div style="margin-bottom:14px"><button class="btn bsm" onclick="recargarTodoDesdeNube()">🔄 Recargar todo desde la nube</button><div style="font-size:11px;color:var(--t3);margin-top:4px">Úsalo si cambiaste ventas o gastos desde otro equipo y no se ven aquí.</div></div>
+          <div id="cfg-reset" style="margin-bottom:14px;padding:10px;border:1px solid #f5c2c2;border-radius:8px;background:#fff5f5"><button class="btn bsm" style="background:#c0392b;color:#fff" onclick="reiniciarSistema()">🗑️ Reiniciar todo en cero</button><div style="font-size:11px;color:var(--t3);margin-top:4px">Borra productos, ventas, fiados, pedidos, gastos, proveedores, combos, grupos y TODO lo de Fábrica. No se puede deshacer. Se conservan los usuarios y los datos del negocio.</div></div>
           <div class="fg"><label class="fl">Nombre del negocio</label><input class="fi" id="cfg-nombre-i" placeholder="Ej: Tienda de Aseo San José"></div>
           <div class="fg mt8"><label class="fl">Teléfono</label><input class="fi" id="cfg-tel-i" placeholder="300 123 4567"></div>
           <div class="fg mt8"><label class="fl">Dirección</label><input class="fi" id="cfg-dir-i" placeholder="Cra 5 #12-34"></div>
@@ -4954,6 +5249,8 @@ tr:last-child td{border-bottom:none}tr:hover td{background:var(--s2)}.low-stock 
 </div></div>
 
 <div class="mo" id="mo-emp"><div class="md" id="mo-emp-body" style="width:480px;max-width:96vw;max-height:90vh;overflow:auto"></div></div>
+<div class="mo" id="mo-gm"><div class="md" id="mo-gm-body" style="width:560px;max-width:96vw;max-height:90vh;overflow:auto"></div></div>
+<div class="mo" id="mo-cmb"><div class="md" id="mo-cmb-body" style="width:560px;max-width:96vw;max-height:90vh;overflow:auto"></div></div>
 <div class="mo" id="mo-imp"><div class="md" id="mo-imp-body" style="width:640px;max-width:96vw;max-height:90vh;overflow:auto"></div></div>
 <div class="mo" id="mo-fab"><div class="md" id="mo-fab-body" style="width:480px"></div></div>
 
