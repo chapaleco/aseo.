@@ -1,4 +1,4 @@
- 
+
 <!DOCTYPE html>
 <html lang="es">
 <head>
@@ -4223,9 +4223,13 @@ function fabHtmlResumen(){
   </div>`;
 }
 // ───────── 1. INVENTARIO ─────────
-function fabHtmlInv(){
+window._fabQ='';
+const fabNorm=t=>String(t||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+function fabFilasInv(){
   const f=fabF();
-  const filas=[...f.items].sort((a,b)=>(a.tipo+a.nombre).localeCompare(b.tipo+b.nombre)).map(i=>{
+  const q=fabNorm(window._fabQ).trim();
+  const lista=q?f.items.filter(i=>fabNorm(i.nombre+' '+(FAB_TIPOS[i.tipo]||i.tipo)).includes(q)):f.items;
+  const filas=[...lista].sort((a,b)=>(a.tipo+a.nombre).localeCompare(b.tipo+b.nombre)).map(i=>{
     const bajo=i.min>0&&i.stock<=i.min;
     return `<tr><td>${fabEsc(i.nombre)}${i.tipo==='envase'&&i.capMl?` <span style="color:var(--t3);font-size:11px">(${fabCapTxt(i.capMl)})</span>`:''}</td>
       <td><span class="badge" style="background:var(--s2)">${FAB_TIPOS[i.tipo]||i.tipo}</span></td>
@@ -4233,12 +4237,22 @@ function fabHtmlInv(){
       <td>${fmt(i.costo)}/${i.unidad}</td><td>${fmt(i.stock*i.costo)}</td>
       <td style="white-space:nowrap"><button class="btn bsm bp" onclick="fabModalEntrada('${i._id}')">+ Entrada</button> <button class="btn bsm" onclick="fabModalTraspaso('${i._id}')">➡️ Tienda</button> <button class="btn bsm" onclick="fabModalItem('${i._id}')">✏️</button> <button class="btn bsm bd" onclick="fabBorrarItem('${i._id}')">🗑</button></td></tr>`;
   }).join('');
+  return filas||fabVacio(6,q?'No hay ítems que coincidan con "'+fabEsc(window._fabQ)+'"':'Aún no hay ítems. Agrega materias primas, envases, tapas y etiquetas.');
+}
+window.fabBuscarInv=function(v){
+  window._fabQ=v;
+  const tb=document.getElementById('fab-inv-tbody'); if(tb) tb.innerHTML=fabFilasInv();
+};
+function fabHtmlInv(){
+  const f=fabF();
+  const filas=fabFilasInv();
   const total=f.items.reduce((a,i)=>a+i.stock*i.costo,0);
   return `<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px">
     <div><div style="font-weight:600;font-size:14px">Materias primas e insumos</div><div style="font-size:12px;color:var(--t3)">Valor en bodega: ${fmt(total)}</div></div>
     <button class="btn bp" onclick="fabModalItem()">+ Nuevo ítem</button></div>
+    <input class="fi" id="fab-inv-q" placeholder="🔍 Buscar ítem por nombre o tipo..." value="${fabEsc(window._fabQ)}" oninput="fabBuscarInv(this.value)" style="margin-bottom:10px">
     <div class="tw"><table><thead><tr><th>Ítem</th><th>Tipo</th><th>Stock</th><th>Costo</th><th>Valor</th><th></th></tr></thead>
-    <tbody>${filas||fabVacio(6,'Aún no hay ítems. Agrega materias primas, envases, tapas y etiquetas.')}</tbody></table></div></div>`;
+    <tbody id="fab-inv-tbody">${filas}</tbody></table></div></div>`;
 }
 window.fabModalItem=function(id){
   const i=id?fabItem(id):null;
